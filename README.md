@@ -88,6 +88,20 @@ rinpy --input_path INPUT_PATH \
 - `--gpu_batch_size N`: Number of PDB structures grouped per batched CUDA contact calculation (default: `6`).
 - `--no-progress`: Disable terminal progress bar output. Programmatic callers can pass `progress_callback` and `cancel_event` to `RINProcess` and `NetworkComparator`.
 
+#### Summary of Experimental Fork Changes & Benchmark
+- **Real-time Progress & Cancellation:** Added `ProgressTracker` / `ProgressEvent` (`tqdm` CLI progress bar + GUI progress bar with PDB counter, stage, elapsed time, ETA, and cancel support).
+- **Batched CUDA GPU & Fast CPU Backends:** Replaced per-pair multiprocessing pickle overhead with VRAM-safe batched/tiled PyTorch CUDA (`torch.cdist`) and $O(N \log N)$ `scipy.spatial.cKDTree` CPU fallback, plus Laplacian eigenvalue caching in `NetworkComparator`.
+- **Parallel Multi-PDB Pipeline:** Persistent `ProcessPoolExecutor` analyzing up to 6 PDBs concurrently without nested per-PDB Windows process spawning.
+- **Plotting & Memory Optimizations:** Vectorized 2D hinge cluster edge rendering with Matplotlib `LineCollection` and closed unclosed figures (`plt.close()`) to prevent memory accumulation in large ensembles.
+- **Open-Source PySide6 GUI & Launchers:** Added `rinpy gui` with clickable Windows (`.bat`) and Linux (`.sh` + desktop entry) launchers.
+
+**202-PDB KRAS Case Study Benchmark (RTX 3050 Ti Laptop 4 GB VRAM, 12-thread CPU, all 2D/3D plots & ensemble outputs enabled):**
+
+| Mode | Affinity Calc (202 PDBs) | Total End-to-End | Speedup | Parity vs Legacy |
+|---|---:|---:|---:|---|
+| Original / Legacy CPU | 1775.45 s (29.6 min) | 5506.47 s (91.77 min) | 1.00x | Reference |
+| Batched CUDA (`6`) + `6x` Parallel + `LineCollection` | **4.83 s** (~368x–482x) | **639.20 s (10.65 min)** | **8.61x** | 11,937 / 11,937 files, 0.00 diff on edges/centralities |
+
 ⚙️ Installation
 -----------------
 

@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import matplotlib as mpl
+from matplotlib.collections import LineCollection
 import matplotlib.pyplot as plt
 import networkx as nx
 import numpy as np
@@ -348,10 +349,12 @@ class HingeAnalyzer:
                 x, y = graph.nodes[n]['x'], graph.nodes[n]['y']
                 ax.text(x, y, str(n), fontsize=6, ha='center', va='center', color='black', alpha=0.6)
 
-        for u, v in graph.edges():
-            x = [graph.nodes[u]['x'], graph.nodes[v]['x']]
-            y = [graph.nodes[u]['y'], graph.nodes[v]['y']]
-            ax.plot(x, y, color=EDGE_COLOR, alpha=0.5, linewidth=0.5)
+        edge_segments = [
+            [(graph.nodes[u]['x'], graph.nodes[u]['y']), (graph.nodes[v]['x'], graph.nodes[v]['y'])]
+            for u, v in graph.edges()
+        ]
+        if edge_segments:
+            ax.add_collection(LineCollection(edge_segments, colors=EDGE_COLOR, linewidths=0.5, alpha=0.5))
 
         hinge_x = [graph.nodes[n]['x'] for n in hinge_residues]
         hinge_y = [graph.nodes[n]['y'] for n in hinge_residues]

@@ -356,6 +356,7 @@ class GraphPlotter:
         plt.tight_layout()
 
         plt.savefig(full_path, dpi=300)
+        plt.close()
         logging.info(f"{centrality_type_name.capitalize()} scores have been saved to {full_path}.")
 
     def plot_histogram(self, scores_dict: dict, centrality_type_name: str) -> None:

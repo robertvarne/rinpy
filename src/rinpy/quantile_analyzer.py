@@ -250,6 +250,7 @@ class QuantileAnalyzer:
         plot_output_filename = os.path.join(self.destination_output_path,
                                             f"frequency_high_percentage_{self.centrality_type.display_name}_bar_plot")
         plt.savefig(plot_output_filename, dpi=300)
+        plt.close(fig)
 
     def _prepare_heatmap_dataframe(self, sorted_out_file_list, is_interactive: bool = False):
         """ prepare the heatmap data for the given high percentage centrality score residues."""
@@ -343,6 +344,7 @@ class QuantileAnalyzer:
         plot_output_filename = os.path.join(self.destination_output_path,
                                             f"frequency_high_percentage_{self.centrality_type.display_name}_heatmap")
         plt.savefig(plot_output_filename, dpi=300, bbox_inches="tight")
+        plt.close()
 
     @staticmethod
     def _has_any_seg_id(df):
