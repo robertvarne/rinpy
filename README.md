@@ -18,7 +18,7 @@
 This repository contains the implementation of the paper [*RinPy, a Python Package for Residue Interaction Network Model to Analyze Protein Structures and Predict Ligand Binding Sites*](https://pubs.acs.org/doi/10.1021/acs.jcim.6c00004).
 
 > [!WARNING]
-> **Experimental Fork Notice:** This repository is an experimental fork of **RinPy** that introduces progress tracking, CUDA GPU / `cKDTree` acceleration, parallel PDB processing, and an open-source PySide6 GUI. Because these additions have not yet been extensively validated across all biological systems and edge cases, **please use the official upstream version ([zehrasarica/rinpy](https://github.com/zehrasarica/rinpy) / `pip install rinpy`) for production scientific projects and publications.**
+> **Experimental Fork Notice (AI-Assisted Development):** This repository is an experimental, AI-assisted fork of **RinPy** that introduces progress tracking, CUDA GPU / `cKDTree` acceleration, parallel PDB processing, and an open-source PySide6 GUI. Because these additions have not yet been extensively validated across all biological systems and edge cases, **please use the official upstream version ([zehrasarica/rinpy](https://github.com/zehrasarica/rinpy) / `pip install rinpy`) for production scientific projects and publications.**
 
 📖 Description
 ------------
@@ -408,3 +408,12 @@ If you use this repository, please cite this study as follows:
 📬 Contact
 ------------
 For questions, contact: zehraacar559@gmail.com, sarica16@itu.edu.tr
+
+🤝 Experimental Fork Contributors & AI Disclosure
+--------------------------------------------------
+The additions in this experimental fork (progress bar & stage callbacks, batched CUDA GPU / `cKDTree` compute backend, parallel PDB pipeline, open-source PySide6 GUI, launchers, and parity tests) were developed with **AI assistance**:
+
+- **robertvarne** — ideas, domain requirements, hardware testing, and validation
+- **Gemini 4 Neon** — AI-assisted software engineering, implementation, and benchmarking
+
+All core scientific methods, original codebase, and case study datasets remain the work of the original **RinPy** authors (*Zehra Sarica, Fethiye Aylin Sungur, and Ozge Kurkcuoglu*).
