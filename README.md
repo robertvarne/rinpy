@@ -17,6 +17,9 @@
 
 This repository contains the implementation of the paper [*RinPy, a Python Package for Residue Interaction Network Model to Analyze Protein Structures and Predict Ligand Binding Sites*](https://pubs.acs.org/doi/10.1021/acs.jcim.6c00004).
 
+> [!WARNING]
+> **Experimental Fork Notice:** This repository is an experimental fork of **RinPy** that introduces progress tracking, CUDA GPU / `cKDTree` acceleration, parallel PDB processing, and an open-source PySide6 GUI. Because these additions have not yet been extensively validated across all biological systems and edge cases, **please use the official upstream version ([zehrasarica/rinpy](https://github.com/zehrasarica/rinpy) / `pip install rinpy`) for production scientific projects and publications.**
+
 📖 Description
 ------------
 **RinPy**, a pip-installable Python package, is designed for constructing, visualizing, and analyzing Residue Interaction Networks (RINs). RIN
@@ -61,6 +64,29 @@ Given a source and a target network (e.g., apo vs. holo), **Network Comparator**
 🖥️ RinPy GUI
 --------------
 To facilitate ease of use, the RinPy Graphical User Interface (GUI) was developed as a companion to this package for the scientific community. The standalone RinPy GUI can be downloaded from [**here**](https://drive.google.com/drive/folders/1GlLva31y7Ebpmpd8Dk6uQmGHCem2vWfO?usp=drive_link), and the **User Manual** is available [**User Manual**](./assets/RinPy_GUI_User_Manual.pdf). Additionally, the User Manual can be accessed directly within the RinPy GUI application via **Help** > **User Manual**.
+
+### Open-Source PySide6 GUI & Performance Features
+RinPy also includes an optional open-source PySide6 GUI (`pip install "rinpy[gui]"`) with real-time progress tracking (PDB counter, active stage, ETA, cancel button) and CPU/CUDA GPU acceleration (`pip install "rinpy[gpu]"`):
+
+```bash
+# Launch the open-source GUI from CLI
+rinpy gui
+# or click launch_rinpy_gui.bat (Windows) / ./launch_rinpy_gui.sh (Linux)
+# On Linux, run ./install_linux_desktop_entry.sh once to add a clickable desktop icon.
+
+# CLI options for progress bar, GPU acceleration, and parallel PDB processing
+rinpy --input_path INPUT_PATH \
+      --output_path OUTPUT_PATH \
+      --calculation_option_file path/to/calculation_options.json \
+      --device auto \
+      --parallel_pdbs 6 \
+      --gpu_batch_size 6
+```
+
+- `--device {auto,cpu,cuda,legacy}`: Select compute backend (`auto` uses CUDA GPU when available with automatic fallback to fast `scipy.spatial.cKDTree` CPU).
+- `--parallel_pdbs N`: Number of PDB structures analyzed concurrently across a persistent worker pool (default: `auto`, up to 6).
+- `--gpu_batch_size N`: Number of PDB structures grouped per batched CUDA contact calculation (default: `6`).
+- `--no-progress`: Disable terminal progress bar output. Programmatic callers can pass `progress_callback` and `cancel_event` to `RINProcess` and `NetworkComparator`.
 
 ⚙️ Installation
 -----------------

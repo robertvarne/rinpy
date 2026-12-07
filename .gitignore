@@ -1,0 +1,28 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# Standalone executables / local binaries & shortcuts
+*.exe
+*.lnk
+
+# Local test & benchmark outputs
+tests/*_output/
+tests/*_out/
+tests/*_benchmark*/
+.rinpy/
+*.log
+
+# IDE settings
+.vscode/
+.idea/

@@ -5,8 +5,10 @@
 """
 
 import logging
+import os
 import pathlib
 import shutil
+import tempfile
 
 RINPY_DEFAULT_FOLDER = ".rinpy"
 DEBUG_LOG = "debug.log"
@@ -23,11 +25,25 @@ class InfoOnlyFilter(logging.Filter):
 
 
 def get_rinpy_log_dir():
-    """Get the rinpy log directory path."""
-    home_dir = pathlib.Path.home()
-    rinpy_dir = home_dir / RINPY_DEFAULT_FOLDER
-    rinpy_dir.mkdir(parents=True, exist_ok=True)
-    return rinpy_dir
+    """Get a writable rinpy log directory path, falling back to temp dir if home is read-only."""
+    env_dir = os.environ.get("RINPY_LOG_DIR")
+    candidates = [
+        pathlib.Path(env_dir) if env_dir else None,
+        pathlib.Path.home() / RINPY_DEFAULT_FOLDER,
+        pathlib.Path(tempfile.gettempdir()) / RINPY_DEFAULT_FOLDER,
+    ]
+    for candidate in candidates:
+        if candidate is None:
+            continue
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            probe = candidate / ".write_test"
+            probe.write_text("", encoding=UTF_8_ENCODING)
+            probe.unlink(missing_ok=True)
+            return candidate
+        except OSError:
+            continue
+    return pathlib.Path(tempfile.gettempdir())
 
 
 log_dir = get_rinpy_log_dir()

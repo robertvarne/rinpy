@@ -15,6 +15,11 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] == "compare":
         compare_main(sys.argv[2:])
         return
+    # `rinpy gui` open-source PySide6 GUI
+    if len(sys.argv) > 1 and sys.argv[1] == "gui":
+        from rinpy.gui.app import main as gui_main
+        gui_main()
+        return
     # Default: RINProcess CLI
     process_main()
 

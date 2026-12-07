@@ -18,7 +18,17 @@ __version__ = "0.2.5"
 __author__ = "Zehra Sarica <zehraacar559@gmail.com, sarica16@itu.edu.tr>"
 
 import rinpy.logging_config
+from rinpy.compute_backend import DeviceInfo, get_device_info, resolve_device
 from rinpy.network_comparator import NetworkComparator
+from rinpy.progress import ProcessCancelledError, ProgressEvent
 from rinpy.rin_process import RINProcess
 
-__all__ = ["RINProcess", "NetworkComparator"]
+__all__ = [
+    "RINProcess",
+    "NetworkComparator",
+    "ProgressEvent",
+    "ProcessCancelledError",
+    "DeviceInfo",
+    "get_device_info",
+    "resolve_device",
+]

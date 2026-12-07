@@ -20,6 +20,7 @@ from scipy.sparse.linalg import eigsh
 
 from rinpy import log_util
 from rinpy import utils
+from rinpy.compute_backend import compute_laplacian_eigenmodes
 from rinpy.constants import RESIDUE_NUMBER, MODE, CHAIN_ID, INSERTION, HIGH_PERCENTAGE_TEMPLATE, RESIDUE_NAME, \
     CENTRALITY_SCORE, TXT_EXT, PDB_EXT, PML_EXT, CSV_EXT, HTML_EXT, PNG_EXT, X, Y, Z, RESIDUE_INDEX, SEGMENT_ID
 from rinpy.log_util import log_details
@@ -49,11 +50,13 @@ class HingeAnalyzer:
     """
 
     def __init__(self, graph: nx.Graph, pdb_name: str, destination_output_path: str,
-                 actual_residue_number_map: dict[int, tuple[str, str, int, str, str, str]]):
+                 actual_residue_number_map: dict[int, tuple[str, str, int, str, str, str]],
+                 device: str = "auto"):
         self.graph = graph
         self.pdb_name = pdb_name
         self.destination_output_path = Path(destination_output_path)
         self.actual_residue_number_map = actual_residue_number_map
+        self.device = device
         mpl.rcParams['font.family'] = 'Times New Roman'
         mpl.rcParams['font.size'] = 12
         self.pymol_utils = PymolUtils(pdb_name=pdb_name,
@@ -75,11 +78,7 @@ class HingeAnalyzer:
             return
 
         k = num_modes + 1
-        eigen_values, eigen_vectors = eigsh(laplacian, k=k, which="SM")
-
-        idx = np.argsort(eigen_values)
-        eigen_values = eigen_values[idx]
-        eigen_vectors = eigen_vectors[:, idx]
+        eigen_values, eigen_vectors = compute_laplacian_eigenmodes(laplacian, k=k, device=self.device)
 
         fiedler_vector = eigen_vectors[:, 1].real
         spectral_modes = eigen_vectors[:, 1:k]  # Fiedler +  {num_modes-1} more num_modes included

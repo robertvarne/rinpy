@@ -14,6 +14,11 @@ import numpy as np
 import pandas as pd
 
 from rinpy import utils
+from rinpy.compute_backend import (
+    compute_residue_affinities_cpu,
+    compute_residue_affinities_cuda,
+    resolve_device,
+)
 from rinpy.constants import *
 from rinpy.log_messages import LOG_MESSAGE
 from rinpy.log_util import log_elapsed_time
@@ -66,7 +71,8 @@ class ResidueNetworkBuilder:
                  destination_output_path: str = None,
                  het_atom_list: list = None,
                  remove_hydrogen: bool = True,
-                 num_workers=None):
+                 num_workers=None,
+                 device: str = "auto"):
         if destination_output_path is None:
             raise ValueError('You must provide an output path to proceed.')
         self.pdb_name = pdb_name
@@ -75,7 +81,9 @@ class ResidueNetworkBuilder:
         self.remove_hydrogen = remove_hydrogen
         self.ppdb = utils.get_ppdb(pdb_file_path=self.pdb_path)
         self.cutoff = cutoff
-        logging.info(f"Cutoff: {self.cutoff}")
+        self.device = device
+        self.resolved_device = resolve_device(device)
+        logging.info(f"Cutoff: {self.cutoff} | Compute backend: {self.resolved_device}")
         self.num_workers = num_workers
         workers_msg = (str(self.num_workers) if self.num_workers is not None else "Detected CPU cores will be used.")
         logging.info(f"CPU workers requested: {workers_msg}")
@@ -236,8 +244,8 @@ class ResidueNetworkBuilder:
 
         return res_atom_df[RECORD_NAME].iloc[0]
 
-    def calculate_contact(self):
-        """Calculate the atom-atom distance between residues."""
+    def prepare_contact_data(self):
+        """Extract residue coordinates, save average coordinate files, and return arrays for contact calculation."""
         residue_average_pdb_list = []
         residue_average_coords_list = []
         atoms_df = self._get_pdb_df()[PdbRecord.ATOM.name]
@@ -249,25 +257,29 @@ class ResidueNetworkBuilder:
 
         residue_coord_dict = {}
         residue_number_list = []
+        coord_blocks = []
+        res_idx_blocks = []
+        atom_counts_list = []
 
         default_atom_names = set()
         residue_index = 1
-        for res_num_key, res_atom_df in residue_chain_dict.items():
+        use_legacy_coords = self.resolved_device == "legacy"
+
+        for zero_idx, (res_num_key, res_atom_df) in enumerate(residue_chain_dict.items()):
             residue_number_list.append(res_num_key)
-            average_values = res_atom_df[[X_COORD, Y_COORD, Z_COORD, B_FACTOR]].mean()
-            x_coord_average = average_values[X_COORD]
-            y_coord_average = average_values[Y_COORD]
-            z_coord_average = average_values[Z_COORD]
-            b_factor_average = average_values[B_FACTOR]
-            temp_coord_list = []
+            coords_arr = res_atom_df[[X_COORD, Y_COORD, Z_COORD]].to_numpy(dtype=np.float64, copy=False)
+            b_factor_average = float(res_atom_df[B_FACTOR].mean())
+            x_coord_average, y_coord_average, z_coord_average = coords_arr.mean(axis=0)
 
-            for _, row in res_atom_df.iterrows():
-                temp_coord_list.append({X_COORD: row[X_COORD],
-                                        Y_COORD: row[Y_COORD],
-                                        Z_COORD: row[Z_COORD]
-                                        })
+            coord_blocks.append(coords_arr)
+            res_idx_blocks.append(np.full(coords_arr.shape[0], zero_idx, dtype=np.int32))
+            atom_counts_list.append(coords_arr.shape[0])
 
-            residue_coord_dict[res_num_key] = temp_coord_list
+            if use_legacy_coords:
+                residue_coord_dict[res_num_key] = [
+                    {X_COORD: float(x), Y_COORD: float(y), Z_COORD: float(z)}
+                    for x, y, z in coords_arr
+                ]
 
             residue_name, chain_id, residue_number, insertion, segment_id = cast(Tuple[str, str, int, str, str],
                                                                                  res_num_key)
@@ -310,17 +322,60 @@ class ResidueNetworkBuilder:
         write_ppdb_to_pdb_file(create_empty_ppdb_atom_df(create_ppdb_atom_df(pd.DataFrame(residue_average_pdb_list))),
                                self.residue_average_pdb_file_path)
 
-        residue_edges_list = self._process_affinity_calculation(residue_number_list, residue_coord_dict)
+        all_coords = np.vstack(coord_blocks) if coord_blocks else np.empty((0, 3), dtype=np.float64)
+        all_res_idx = np.concatenate(res_idx_blocks) if res_idx_blocks else np.empty((0,), dtype=np.int32)
+        atom_counts_arr = np.asarray(atom_counts_list, dtype=np.int64)
+        return all_coords, all_res_idx, atom_counts_arr, residue_number_list, residue_coord_dict
+
+    def save_edges(self, residue_edges_list) -> bool:
+        """Persist computed residue edges to TSV and return whether any edges exist."""
         if residue_edges_list:
             residue_edges_df = pd.DataFrame(residue_edges_list, columns=[SOURCE, TARGET, AFFINITY])
-
             residue_edges_df.to_csv(str(self.residue_edges_file_path),
                                     sep='\t',
                                     index=False,
                                     header=False)
             return True
+        return False
+
+    def calculate_contact(self):
+        """Calculate the atom-atom distance between residues."""
+        all_coords, all_res_idx, atom_counts_arr, residue_number_list, residue_coord_dict = self.prepare_contact_data()
+        if self.resolved_device == "legacy":
+            residue_edges_list = self._process_affinity_calculation(residue_number_list, residue_coord_dict)
         else:
-            return False
+            residue_edges_list = self._process_affinity_calculation_fast(all_coords, all_res_idx, atom_counts_arr)
+        return self.save_edges(residue_edges_list)
+
+    @log_elapsed_time(message="CALCULATE AFFINITY")
+    def _process_affinity_calculation_fast(self, all_coords: np.ndarray, all_res_idx: np.ndarray,
+                                           atom_counts_arr: np.ndarray):
+        """Accelerated residue affinity calculation via CUDA GPU or CPU cKDTree."""
+        if self.resolved_device == "cuda":
+            try:
+                logging.info(f"Running tiled CUDA GPU contact calculation for {self.pdb_name} ({len(all_coords)} atoms).")
+                return compute_residue_affinities_cuda(
+                    coords=all_coords,
+                    atom_res_idx=all_res_idx,
+                    atom_counts_per_res=atom_counts_arr,
+                    cutoff=self.cutoff,
+                    source_key=SOURCE,
+                    target_key=TARGET,
+                    affinity_key=AFFINITY,
+                )
+            except Exception as exc:
+                logging.warning(f"CUDA contact calculation failed ({exc}); falling back to CPU cKDTree.")
+
+        logging.info(f"Running optimized CPU (cKDTree) contact calculation for {self.pdb_name} ({len(all_coords)} atoms).")
+        return compute_residue_affinities_cpu(
+            coords=all_coords,
+            atom_res_idx=all_res_idx,
+            atom_counts_per_res=atom_counts_arr,
+            cutoff=self.cutoff,
+            source_key=SOURCE,
+            target_key=TARGET,
+            affinity_key=AFFINITY,
+        )
 
     @log_elapsed_time(message="CALCULATE AFFINITY")
     def _process_affinity_calculation(self, residue_number_list, residue_coord_dict):

@@ -17,6 +17,7 @@ if matplotlib.get_backend() != "Agg":
     matplotlib.use("Agg")
 
 from rinpy import utils
+from rinpy.compute_backend import get_device_info, resolve_device
 from rinpy.constants import CENTRALITY_PDB_TEMPLATE, HIGH_PERCENTAGE_TEMPLATE, RESIDUE_NUMBER, VALUE, \
     CENTRALITY_CSV_TEMPLATE, RESIDUE_EDGES_FILE, RESIDUE_AVERAGE_COORDINATES_FILE, IS_CHECKED, \
     RESIDUE_NAME, CHAIN_ID, INSERTION, X_COORD, Z_COORD, Y_COORD, RESIDUE_INDEX, TOP_PERCENTAGE_TILE, SOURCE_RESIDUE, \
@@ -82,12 +83,15 @@ class CentralityAnalyzer:
         """
 
     def __init__(self, pdb_name, number_of_amino_acid, destination_output_path=None, calculation_options=None,
-                 actual_residue_number_map: dict[int, tuple[str, str, int, str, str, str]] = None):
+                 actual_residue_number_map: dict[int, tuple[str, str, int, str, str, str]] = None,
+                 device: str = "auto"):
         if destination_output_path is None:
             raise ValueError('You must provide an output path to proceed.')
         self.pdb_name = pdb_name
         self.calculation_options = calculation_options
         self.number_of_amino_acid = number_of_amino_acid
+        self.device = device
+        self.resolved_device = resolve_device(device)
         logging.info(f"Number of amino acid: {self.number_of_amino_acid}")
         self.destination_output_path = destination_output_path
         utils.create_folder_not_exists(os.path.join(self.destination_output_path))
@@ -402,7 +406,14 @@ class CentralityAnalyzer:
         if CentralityType.BET == centrality_type:
             filename = self._get_cvs_filename(centrality_type=centrality_type)
             filename_path = os.path.join(centrality_root_path, filename)
-            scores_dict = nx.betweenness_centrality(G=self.graph, weight="weight")
+            if self.resolved_device == "cuda" and get_device_info().cugraph_available:
+                try:
+                    scores_dict = nx.betweenness_centrality(G=self.graph, weight="weight", backend="cugraph")
+                except Exception as exc:
+                    logging.warning(f"nx-cugraph betweenness failed ({exc}); using CPU NetworkX.")
+                    scores_dict = nx.betweenness_centrality(G=self.graph, weight="weight")
+            else:
+                scores_dict = nx.betweenness_centrality(G=self.graph, weight="weight")
             utils.write_centrality_scores_to_file(
                 filename_path=filename_path,
                 score_dict=scores_dict,

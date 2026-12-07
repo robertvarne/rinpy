@@ -5,25 +5,107 @@
 """
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import glob
 import json
 import logging
+import time
 from datetime import datetime
 from pathlib import Path
+
+import numpy as np
 
 from rinpy import log_util, logging_config
 from rinpy.centrality_analyzer import CentralityAnalyzer
 from rinpy.centrality_pdb_mapper import CentralityPdbMapper
+from rinpy.compute_backend import (
+    compute_residue_affinities_cpu,
+    compute_residue_affinities_cuda_batch,
+    get_device_info,
+    resolve_device,
+)
 from rinpy.font_utils import load_fonts_once
 from rinpy.hinge_analyzer import HingeAnalyzer
 from rinpy.log_util import *
+from rinpy.progress import ProcessCancelledError, ProgressCallback, ProgressTracker
 from rinpy.quantile_analyzer import QuantileAnalyzer
-from rinpy.residue_network_builder import ResidueNetworkBuilder
+from rinpy.residue_network_builder import AFFINITY, ResidueNetworkBuilder, SOURCE, TARGET
 from rinpy.trajectory import Trajectory
 from rinpy.utils import *
 
 _PDB_ID_LENGTH = 4
 _CLUSTER_NUMBER = 'cluster_number'
+_WORKER_FONTS_INITIALIZED = False
+
+
+def _analyze_single_pdb_worker(job: dict) -> dict:
+    """
+    Top-level worker executed inside a persistent ProcessPoolExecutor to process
+    Centrality, PDB Mapping, Quantiles, and Hinge analysis for one PDB without
+    spawning nested multiprocessing pools or importing CUDA/PyTorch.
+    """
+    global _WORKER_FONTS_INITIALIZED
+    import matplotlib
+    if matplotlib.get_backend() != "Agg":
+        matplotlib.use("Agg")
+
+    if not _WORKER_FONTS_INITIALIZED:
+        load_fonts_once()
+        _WORKER_FONTS_INITIALIZED = True
+
+    t0 = time.perf_counter()
+    pdb_name = job["pdb_name"]
+    number_of_amino_acid = job["number_of_amino_acid"]
+    output_path = job["output_path"]
+    calculation_options = job["calculation_options"]
+    actual_residue_number_map = job["actual_residue_number_map"]
+
+    ca = CentralityAnalyzer(
+        pdb_name=pdb_name,
+        number_of_amino_acid=number_of_amino_acid,
+        destination_output_path=output_path,
+        calculation_options=calculation_options,
+        actual_residue_number_map=actual_residue_number_map,
+        device="cpu",
+    )
+    ca.build_network()
+    ca.calculate_all_scores(use_parallel=False)
+
+    cpm = CentralityPdbMapper(
+        graph=ca.graph,
+        pdb_name=pdb_name,
+        destination_output_path=output_path,
+        calculation_options=calculation_options,
+    )
+    cpm.process()
+
+    ca.calculate_quantiles(use_parallel=False)
+
+    hc = HingeAnalyzer(
+        graph=ca.graph,
+        pdb_name=pdb_name,
+        destination_output_path=output_path,
+        actual_residue_number_map=actual_residue_number_map,
+        device="cpu",
+    )
+    nums_cluster = None
+    if _CLUSTER_NUMBER in calculation_options and calculation_options[_CLUSTER_NUMBER][IS_CHECKED]:
+        nums_cluster = calculation_options[_CLUSTER_NUMBER][VALUE]
+    hc.compute_hinge_residues_with_sign(num_modes=nums_cluster)
+
+    bet_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}')
+    clos_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}')
+    deg_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}')
+
+    return {
+        "order_idx": job["order_idx"],
+        "pdb_name": pdb_name,
+        "number_of_amino_acid": number_of_amino_acid,
+        "bet_file": bet_file,
+        "clos_file": clos_file,
+        "deg_file": deg_file,
+        "elapsed_sec": time.perf_counter() - t0,
+    }
 
 
 class RINProcess:
@@ -66,7 +148,10 @@ class RINProcess:
     _fonts_initialized = False
 
     def __init__(self, output_path: str = None, input_path: str = None, pdb_ids: str = None, trajectory_file=None,
-                 stride=1, calculation_options=None, ligand_dict=None, num_workers: int = None):
+                 stride=1, calculation_options=None, ligand_dict=None, num_workers: int = None,
+                 progress_callback: ProgressCallback | None = None, show_progress: bool = True,
+                 cancel_event=None, device: str = "auto",
+                 parallel_pdbs: int | None = None, gpu_batch_size: int = 6):
 
         if not RINProcess._fonts_initialized:
             load_fonts_once()
@@ -84,6 +169,17 @@ class RINProcess:
         self.stride = stride
         self.ligand_dict = ligand_dict
         self.num_workers = num_workers
+        self.progress_callback = progress_callback
+        self.show_progress = show_progress
+        self.cancel_event = cancel_event
+        self.device = device
+        self.resolved_device = resolve_device(device)
+        self.parallel_pdbs = parallel_pdbs
+        self.gpu_batch_size = max(1, int(gpu_batch_size))
+        logging.info(
+            f"RINProcess compute device: requested='{self.device}' -> active='{self.resolved_device}' "
+            f"({get_device_info().label}) | parallel_pdbs={self.parallel_pdbs} | gpu_batch_size={self.gpu_batch_size}"
+        )
 
         self.calculation_options = calculation_options
 
@@ -181,7 +277,8 @@ class RINProcess:
                                     destination_output_path=destination_output_path,
                                     het_atom_list=het_atom_list,
                                     remove_hydrogen=calculation_options[REMOVE_HYDROGEN][IS_CHECKED],
-                                    num_workers=self.num_workers)
+                                    num_workers=self.num_workers,
+                                    device=self.device)
 
         is_success = rgb.calculate_contact()
 
@@ -199,7 +296,8 @@ class RINProcess:
                                 number_of_amino_acid=number_of_amino_acid,
                                 destination_output_path=destination_output_path,
                                 calculation_options=calculation_options,
-                                actual_residue_number_map=actual_residue_number_map)
+                                actual_residue_number_map=actual_residue_number_map,
+                                device=self.device)
         ca.build_network()
         ca.calculate_all_scores(use_parallel=True)
         return ca
@@ -212,7 +310,8 @@ class RINProcess:
         hc = HingeAnalyzer(graph=graph,
                            pdb_name=pdb_name,
                            destination_output_path=destination_output_path,
-                           actual_residue_number_map=actual_residue_number_map)
+                           actual_residue_number_map=actual_residue_number_map,
+                           device=self.device)
         nums_cluster = None
         if _CLUSTER_NUMBER in calculation_options and calculation_options[_CLUSTER_NUMBER][IS_CHECKED]:
             nums_cluster = calculation_options[_CLUSTER_NUMBER][VALUE]
@@ -321,6 +420,252 @@ class RINProcess:
         logging.info(f"Total elapsed duration is {delta.total_seconds()} seconds ({hours}h {minutes}m {seconds}s).")
         logging_config.save_logs(output_dir=output_path)
 
+    def _resolve_parallel_pdbs(self, total_pdbs: int) -> int:
+        """Determine how many PDB structures to analyze concurrently in Stage 2."""
+        if total_pdbs <= 1 or self.resolved_device == "legacy":
+            return 1
+        if self.parallel_pdbs is not None:
+            return max(1, min(int(self.parallel_pdbs), total_pdbs))
+        cpu_cores = os.cpu_count() or 2
+        return max(1, min(6, max(1, cpu_cores // 2), total_pdbs))
+
+    def _run_batched_parallel_pipeline(
+        self,
+        output_path_pdb_ids: list,
+        output_path: str,
+        effective_parallel_pdbs: int,
+        total_start_time,
+    ) -> bool:
+        """
+        Two-stage hybrid pipeline for multi-PDB ensembles:
+          Stage 1: Batched CUDA GPU (or fast CPU cKDTree) contact/affinity construction
+                   in the main process (single CUDA context, zero VRAM duplication).
+          Stage 2: Persistent ProcessPoolExecutor analyzing `effective_parallel_pdbs`
+                   structures concurrently without nested per-PDB multiprocessing pools.
+        """
+        total_pdbs = len(output_path_pdb_ids)
+        stages_per_pdb = 2  # Stage 1: Network Builder (batched), Stage 2: Full Analysis
+        tracker = ProgressTracker(
+            module="RINProcess",
+            total_items=total_pdbs,
+            stages_per_item=stages_per_pdb,
+            progress_callback=self.progress_callback,
+            show_progress=self.show_progress,
+            cancel_event=self.cancel_event,
+        )
+        tracker.start(total_items=total_pdbs, stages_per_item=stages_per_pdb)
+
+        cutoff_value = DEFAULT_CUTOFF
+        if CUTOFF in self.calculation_options:
+            option = self.calculation_options[CUTOFF]
+            if option.get(IS_CHECKED):
+                cutoff_value = option[VALUE]
+
+        ready_jobs: list[dict] = []
+        not_processed_pdb_ids: list[str] = []
+
+        try:
+            # --- Stage 1: Batched Residue Network Building (single GPU context) ---
+            stage1_t0 = time.perf_counter()
+            batch_size = self.gpu_batch_size if self.resolved_device == "cuda" else max(1, effective_parallel_pdbs)
+            stage1_label = (
+                f"Batched CUDA Network Builder (batch={batch_size})"
+                if self.resolved_device == "cuda"
+                else "CPU cKDTree Network Builder"
+            )
+            logging.info(
+                f"Stage 1: Building residue networks for {total_pdbs} PDBs "
+                f"(device={self.resolved_device}, batch_size={batch_size})..."
+            )
+
+            for batch_start in range(0, total_pdbs, batch_size):
+                tracker.check_cancelled()
+                batch_paths = output_path_pdb_ids[batch_start:batch_start + batch_size]
+                builders: list[tuple[int, str, ResidueNetworkBuilder]] = []
+                batch_arrays: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
+                for offset, pdb_file_path in enumerate(batch_paths):
+                    order_idx = batch_start + offset
+                    pdb_name = Path(str(pdb_file_path)).stem
+                    het_atom_list = (
+                        self.ligand_dict[pdb_name]
+                        if self.ligand_dict is not None and pdb_name in self.ligand_dict
+                        else None
+                    )
+                    rgb = ResidueNetworkBuilder(
+                        pdb_name=pdb_name,
+                        pdb_path=pdb_file_path,
+                        use_preprocess=True,
+                        cutoff=cutoff_value,
+                        destination_output_path=output_path,
+                        het_atom_list=het_atom_list,
+                        remove_hydrogen=self.calculation_options[REMOVE_HYDROGEN][IS_CHECKED],
+                        num_workers=self.num_workers,
+                        device=self.device,
+                    )
+                    all_coords, all_res_idx, atom_counts_arr, _, _ = rgb.prepare_contact_data()
+                    builders.append((order_idx, pdb_name, rgb))
+                    batch_arrays.append((all_coords, all_res_idx, atom_counts_arr))
+
+                aff_t0 = time.perf_counter()
+                if self.resolved_device == "cuda":
+                    try:
+                        batch_edges = compute_residue_affinities_cuda_batch(
+                            batch_items=batch_arrays,
+                            cutoff=cutoff_value,
+                            source_key=SOURCE,
+                            target_key=TARGET,
+                            affinity_key=AFFINITY,
+                        )
+                    except Exception as exc:
+                        logging.warning(f"Batched CUDA affinity failed ({exc}); falling back to CPU cKDTree.")
+                        batch_edges = [
+                            compute_residue_affinities_cpu(
+                                coords=c,
+                                atom_res_idx=r,
+                                atom_counts_per_res=cnt,
+                                cutoff=cutoff_value,
+                                source_key=SOURCE,
+                                target_key=TARGET,
+                                affinity_key=AFFINITY,
+                            )
+                            for c, r, cnt in batch_arrays
+                        ]
+                else:
+                    batch_edges = [
+                        compute_residue_affinities_cpu(
+                            coords=c,
+                            atom_res_idx=r,
+                            atom_counts_per_res=cnt,
+                            cutoff=cutoff_value,
+                            source_key=SOURCE,
+                            target_key=TARGET,
+                            affinity_key=AFFINITY,
+                        )
+                        for c, r, cnt in batch_arrays
+                    ]
+                aff_elapsed = time.perf_counter() - aff_t0
+                logging.info(
+                    f"Batched CALCULATE AFFINITY ({len(builders)} PDBs, {self.resolved_device}): "
+                    f"{aff_elapsed:.2f} seconds"
+                )
+
+                for (order_idx, pdb_name, rgb), edges in zip(builders, batch_edges):
+                    is_success = rgb.save_edges(edges)
+                    if not is_success:
+                        logging.warning(
+                            f"{pdb_name}: No residue–residue interactions were detected "
+                            f"within cutoff (<= {rgb.cutoff} Å). Skipped."
+                        )
+                        not_processed_pdb_ids.append(pdb_name)
+                        tracker.update(
+                            current_item=order_idx + 1,
+                            item_name=pdb_name.upper(),
+                            stage="Skipped (no contacts)",
+                            stage_index=stages_per_pdb,
+                            total_stages=stages_per_pdb,
+                            advance=stages_per_pdb,
+                        )
+                        continue
+
+                    ready_jobs.append(
+                        {
+                            "order_idx": order_idx,
+                            "pdb_name": pdb_name,
+                            "number_of_amino_acid": rgb.get_number_of_amino_acid(),
+                            "output_path": output_path,
+                            "calculation_options": self.calculation_options,
+                            "actual_residue_number_map": rgb.get_actual_residue_number_map(),
+                        }
+                    )
+                    tracker.update(
+                        current_item=order_idx + 1,
+                        item_name=pdb_name.upper(),
+                        stage=stage1_label,
+                        stage_index=1,
+                        total_stages=stages_per_pdb,
+                        advance=1,
+                    )
+
+            logging.info(
+                f"Stage 1 (All Residue Networks) Duration: {time.perf_counter() - stage1_t0:.2f} seconds "
+                f"({len(ready_jobs)}/{total_pdbs} ready)"
+            )
+
+            # --- Stage 2: Persistent ProcessPoolExecutor over PDBs ---
+            stage2_t0 = time.perf_counter()
+            completed_results: list[dict] = []
+            logging.info(
+                f"Stage 2: Analyzing {len(ready_jobs)} PDBs across {effective_parallel_pdbs} parallel workers..."
+            )
+
+            if ready_jobs:
+                with ProcessPoolExecutor(max_workers=effective_parallel_pdbs) as executor:
+                    futures = {executor.submit(_analyze_single_pdb_worker, job): job for job in ready_jobs}
+                    done_count = 0
+                    try:
+                        for fut in as_completed(futures):
+                            tracker.check_cancelled()
+                            res = fut.result()
+                            completed_results.append(res)
+                            done_count += 1
+                            logging.info(
+                                f"Completed {res['pdb_name'].upper()} ({done_count}/{len(ready_jobs)}) "
+                                f"in {res['elapsed_sec']:.2f}s"
+                            )
+                            tracker.update(
+                                current_item=done_count,
+                                item_name=res["pdb_name"].upper(),
+                                stage=f"Finished PDB ({effective_parallel_pdbs}x parallel)",
+                                stage_index=2,
+                                total_stages=stages_per_pdb,
+                                advance=1,
+                            )
+                    except ProcessCancelledError:
+                        for pending in futures:
+                            pending.cancel()
+                        raise
+
+            logging.info(f"Stage 2 (Parallel PDB Analysis) Duration: {time.perf_counter() - stage2_t0:.2f} seconds")
+
+            # Preserve exact deterministic input order for ensemble quantile aggregation
+            completed_results.sort(key=lambda r: r["order_idx"])
+            bet_high_percentage_dict = {r["pdb_name"]: r["bet_file"] for r in completed_results}
+            clos_high_percentage_dict = {r["pdb_name"]: r["clos_file"] for r in completed_results}
+            deg_high_percentage_dict = {r["pdb_name"]: r["deg_file"] for r in completed_results}
+            total_amino_acids_map = {r["pdb_name"]: r["number_of_amino_acid"] for r in completed_results}
+            success_pdb_ids = [r["pdb_name"] for r in completed_results]
+
+            if len(success_pdb_ids) > 1:
+                tracker.update(
+                    current_item=total_pdbs,
+                    item_name="Ensemble",
+                    stage="Processing Quantile Outputs",
+                    stage_index=stages_per_pdb,
+                    total_stages=stages_per_pdb,
+                    advance=0,
+                )
+                self._process_quantile_output(
+                    bet_high_percentage_dict=bet_high_percentage_dict,
+                    clos_high_percentage_dict=clos_high_percentage_dict,
+                    deg_high_percentage_dict=deg_high_percentage_dict,
+                    destination_output_path=output_path,
+                    calculation_options=self.calculation_options,
+                )
+
+            self._print_summary(
+                not_processed_pdb_ids,
+                output_path,
+                success_pdb_ids,
+                total_amino_acids_map,
+                total_start_time,
+            )
+            tracker.finish(message=f"Completed ({len(success_pdb_ids)}/{total_pdbs} PDBs)")
+        finally:
+            tracker.close()
+
+        return True
+
     @log_with_stars("[RINProcess] Module")
     @log_time("RIN Process")
     def start_process(self) -> bool:
@@ -343,83 +688,174 @@ class RINProcess:
         if output_path_pdb_ids:
             logging.info(f"Processing PDB files: {output_path_pdb_ids}")
             total_start_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
-            for pdb_file_path in output_path_pdb_ids:
-                pdb_name = Path(str(pdb_file_path)).stem
+            total_pdbs = len(output_path_pdb_ids)
+            effective_parallel_pdbs = self._resolve_parallel_pdbs(total_pdbs)
 
-                start_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
+            if effective_parallel_pdbs > 1:
+                return self._run_batched_parallel_pipeline(
+                    output_path_pdb_ids=output_path_pdb_ids,
+                    output_path=output_path,
+                    effective_parallel_pdbs=effective_parallel_pdbs,
+                    total_start_time=total_start_time,
+                )
 
-                log_util.log_star_message(pdb_name.upper())
-                logging.info(f'Start time: {start_time.time()}')
+            stages_per_pdb = 5
+            tracker = ProgressTracker(
+                module="RINProcess",
+                total_items=total_pdbs,
+                stages_per_item=stages_per_pdb,
+                progress_callback=self.progress_callback,
+                show_progress=self.show_progress,
+                cancel_event=self.cancel_event,
+            )
+            tracker.start(total_items=total_pdbs, stages_per_item=stages_per_pdb)
+            try:
+                for pdb_idx, pdb_file_path in enumerate(output_path_pdb_ids, start=1):
+                    tracker.check_cancelled()
+                    pdb_name = Path(str(pdb_file_path)).stem
 
-                residue_network_builder, is_success = self._process_residue_network_builder(pdb_name=pdb_name,
-                                                                                            pdb_path=pdb_file_path,
-                                                                                            use_preprocess=True,
-                                                                                            destination_output_path=output_path,
-                                                                                            calculation_options=self.calculation_options)
+                    start_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
 
-                if not is_success:
-                    logging.info(
-                        f"{pdb_name}: No residue–residue interactions were detected "
-                        f"within the specified distance cutoff "
-                        f"(≤ {residue_network_builder.cutoff} Å). "
-                        f"Edge weights could not be constructed."
+                    log_util.log_star_message(pdb_name.upper())
+                    logging.info(f'Start time: {start_time.time()}')
+
+                    tracker.update(
+                        current_item=pdb_idx,
+                        item_name=pdb_name.upper(),
+                        stage="Residue Network Builder",
+                        stage_index=1,
+                        total_stages=stages_per_pdb,
+                        advance=0,
                     )
-                    logging.warning(
-                        f"{pdb_name}: No residue–residue interactions were detected "
-                        f"within the specified distance cutoff "
-                        f"(≤ {residue_network_builder.cutoff} Å). "
-                        f"Edge weights could not be constructed."
+                    residue_network_builder, is_success = self._process_residue_network_builder(pdb_name=pdb_name,
+                                                                                                pdb_path=pdb_file_path,
+                                                                                                use_preprocess=True,
+                                                                                                destination_output_path=output_path,
+                                                                                                calculation_options=self.calculation_options)
+
+                    if not is_success:
+                        logging.info(
+                            f"{pdb_name}: No residue–residue interactions were detected "
+                            f"within the specified distance cutoff "
+                            f"(≤ {residue_network_builder.cutoff} Å). "
+                            f"Edge weights could not be constructed."
+                        )
+                        logging.warning(
+                            f"{pdb_name}: No residue–residue interactions were detected "
+                            f"within the specified distance cutoff "
+                            f"(≤ {residue_network_builder.cutoff} Å). "
+                            f"Edge weights could not be constructed."
+                        )
+
+                        not_processed_pdb_ids.append(pdb_name)
+                        tracker.update(
+                            current_item=pdb_idx,
+                            item_name=pdb_name.upper(),
+                            stage="Skipped (no contacts)",
+                            stage_index=stages_per_pdb,
+                            total_stages=stages_per_pdb,
+                            advance=stages_per_pdb,
+                        )
+                        continue
+
+                    number_of_amino_acid = residue_network_builder.get_number_of_amino_acid()
+                    total_amino_acids_map[pdb_name] = number_of_amino_acid
+
+                    tracker.update(
+                        current_item=pdb_idx,
+                        item_name=pdb_name.upper(),
+                        stage="Centrality Analyzer",
+                        stage_index=2,
+                        total_stages=stages_per_pdb,
+                        advance=1,
+                    )
+                    ca = self._process_centrality_analyzer(pdb_name=pdb_name,
+                                                           number_of_amino_acid=number_of_amino_acid,
+                                                           destination_output_path=output_path,
+                                                           calculation_options=self.calculation_options,
+                                                           actual_residue_number_map=residue_network_builder.get_actual_residue_number_map())
+
+                    bet_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}'
+                    clos_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}'
+                    deg_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}'
+
+                    bet_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, bet_high_percentage_filename)
+                    clos_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, clos_high_percentage_filename)
+                    deg_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, deg_high_percentage_filename)
+
+                    tracker.update(
+                        current_item=pdb_idx,
+                        item_name=pdb_name.upper(),
+                        stage="Centrality PDB Mapper",
+                        stage_index=3,
+                        total_stages=stages_per_pdb,
+                        advance=1,
+                    )
+                    cpm = self._process_centrality_pdb_mapper(graph=ca.graph,
+                                                              pdb_name=pdb_name,
+                                                              destination_output_path=output_path,
+                                                              calculation_options=self.calculation_options)
+
+                    tracker.update(
+                        current_item=pdb_idx,
+                        item_name=pdb_name.upper(),
+                        stage="Quantile Analyzer",
+                        stage_index=4,
+                        total_stages=stages_per_pdb,
+                        advance=1,
+                    )
+                    self._process_quantiles(ca=ca, use_parallel=(self.resolved_device == "legacy"))
+
+                    tracker.update(
+                        current_item=pdb_idx,
+                        item_name=pdb_name.upper(),
+                        stage="Hinge Residues Analyzer",
+                        stage_index=5,
+                        total_stages=stages_per_pdb,
+                        advance=1,
+                    )
+                    hc = self._process_hinge_analyzer(graph=ca.graph,
+                                                      pdb_name=pdb_name,
+                                                      destination_output_path=output_path,
+                                                      actual_residue_number_map=residue_network_builder.get_actual_residue_number_map(),
+                                                      calculation_options=self.calculation_options)
+
+                    tracker.update(
+                        current_item=pdb_idx,
+                        item_name=pdb_name.upper(),
+                        stage="Finished PDB",
+                        stage_index=stages_per_pdb,
+                        total_stages=stages_per_pdb,
+                        advance=1,
                     )
 
-                    not_processed_pdb_ids.append(pdb_name)
-                    continue
+                    end_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
+                    logging.info(f'End time: {end_time.time()}')
+                    delta = end_time - start_time
+                    logging.info(f"Elapsed duration for {pdb_name.upper()} is {delta.total_seconds()} seconds")
+                    log_util.log_star_message(pdb_name.upper())
+                    success_pdb_ids.append(pdb_name)
 
-                number_of_amino_acid = residue_network_builder.get_number_of_amino_acid()
-                total_amino_acids_map[pdb_name] = number_of_amino_acid
-
-                ca = self._process_centrality_analyzer(pdb_name=pdb_name,
-                                                       number_of_amino_acid=number_of_amino_acid,
-                                                       destination_output_path=output_path,
-                                                       calculation_options=self.calculation_options,
-                                                       actual_residue_number_map=residue_network_builder.get_actual_residue_number_map())
-
-                bet_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}'
-                clos_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}'
-                deg_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}'
-
-                bet_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, bet_high_percentage_filename)
-                clos_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, clos_high_percentage_filename)
-                deg_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, deg_high_percentage_filename)
-
-                cpm = self._process_centrality_pdb_mapper(graph=ca.graph,
-                                                          pdb_name=pdb_name,
-                                                          destination_output_path=output_path,
-                                                          calculation_options=self.calculation_options)
-
-                self._process_quantiles(ca=ca, use_parallel=True)
-
-                hc = self._process_hinge_analyzer(graph=ca.graph,
-                                                  pdb_name=pdb_name,
+                if len(success_pdb_ids) > 1:
+                    tracker.update(
+                        current_item=total_pdbs,
+                        item_name="Ensemble",
+                        stage="Processing Quantile Outputs",
+                        stage_index=stages_per_pdb,
+                        total_stages=stages_per_pdb,
+                        advance=0,
+                    )
+                    self._process_quantile_output(bet_high_percentage_dict=bet_high_percentage_dict,
+                                                  clos_high_percentage_dict=clos_high_percentage_dict,
+                                                  deg_high_percentage_dict=deg_high_percentage_dict,
                                                   destination_output_path=output_path,
-                                                  actual_residue_number_map=residue_network_builder.get_actual_residue_number_map(),
                                                   calculation_options=self.calculation_options)
 
-                end_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
-                logging.info(f'End time: {end_time.time()}')
-                delta = end_time - start_time
-                logging.info(f"Elapsed duration for {pdb_name.upper()} is {delta.total_seconds()} seconds")
-                log_util.log_star_message(pdb_name.upper())
-                success_pdb_ids.append(pdb_name)
-
-            if len(success_pdb_ids) > 1:
-                self._process_quantile_output(bet_high_percentage_dict=bet_high_percentage_dict,
-                                              clos_high_percentage_dict=clos_high_percentage_dict,
-                                              deg_high_percentage_dict=deg_high_percentage_dict,
-                                              destination_output_path=output_path,
-                                              calculation_options=self.calculation_options)
-
-            self._print_summary(not_processed_pdb_ids, output_path, success_pdb_ids, total_amino_acids_map,
-                                total_start_time)
+                self._print_summary(not_processed_pdb_ids, output_path, success_pdb_ids, total_amino_acids_map,
+                                    total_start_time)
+                tracker.finish(message=f"Completed ({len(success_pdb_ids)}/{total_pdbs} PDBs)")
+            finally:
+                tracker.close()
 
             return True
         else:
@@ -482,6 +918,22 @@ def build_parser():
                         type=int,
                         default=None,
                         help="Number of CPU worker processes to use (default: use all detected CPU cores.)")
+    parser.add_argument("--no-progress",
+                        action="store_true",
+                        help="Disable terminal progress bar output.")
+    parser.add_argument("--device",
+                        type=str,
+                        choices=["auto", "cpu", "cuda", "legacy"],
+                        default="auto",
+                        help="Compute backend: 'auto' (CUDA GPU if available), 'cpu' (fast cKDTree), 'cuda', or 'legacy'.")
+    parser.add_argument("--parallel_pdbs",
+                        type=int,
+                        default=None,
+                        help="Number of PDB structures to analyze concurrently (default: auto, up to 6).")
+    parser.add_argument("--gpu_batch_size",
+                        type=int,
+                        default=6,
+                        help="Number of PDB structures batched together on CUDA GPU for contact calculation (default: 6).")
     args = parser.parse_args()
     return args
 
@@ -503,7 +955,11 @@ def main():
                      calculation_options=calculation_options,
                      trajectory_file=args.trajectory_file,
                      stride=args.stride,
-                     num_workers=args.num_workers)
+                     num_workers=args.num_workers,
+                     show_progress=not args.no_progress,
+                     device=args.device,
+                     parallel_pdbs=args.parallel_pdbs,
+                     gpu_batch_size=args.gpu_batch_size)
 
     rin.start_process()
 

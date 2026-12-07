@@ -22,10 +22,12 @@ from scipy.sparse.linalg import eigsh
 
 from rinpy import utils, logging_config
 from rinpy.communication_path_efficiency import CommunicationPathEfficiency, _RESIDUE_PAIR_TYPE
+from rinpy.compute_backend import compute_laplacian_eigenmodes, resolve_device
 from rinpy.constants import HIGH_PERCENTAGE_TEMPLATE, ATOM_NUMBER, CENTRALITY_SCORE, RESIDUE_NAME, CHAIN_ID, \
     RESIDUE_NUMBER, INSERTION, SEGMENT_ID, CENTRALITY_CSV_TEMPLATE, X, Y, Z
 from rinpy.font_utils import load_fonts_once
 from rinpy.log_util import log_time, log_with_stars
+from rinpy.progress import ProgressCallback, ProgressTracker
 from rinpy.style_config import FONT_STYLES, FONT_FAMILY
 from rinpy.utils import CentralityType
 
@@ -136,11 +138,22 @@ class NetworkComparator:
     def __init__(self, source_input_path: str,
                  target_input_path: str,
                  output_path: str,
-                 residue_pairs: list[_RESIDUE_PAIR_TYPE] | None = None):
+                 residue_pairs: list[_RESIDUE_PAIR_TYPE] | None = None,
+                 progress_callback: ProgressCallback | None = None,
+                 show_progress: bool = True,
+                 cancel_event=None,
+                 device: str = "auto"):
 
         if not NetworkComparator._fonts_initialized:
             load_fonts_once()
             NetworkComparator._fonts_initialized = True
+
+        self.progress_callback = progress_callback
+        self.show_progress = show_progress
+        self.cancel_event = cancel_event
+        self.device = device
+        self.resolved_device = resolve_device(device)
+        self._modes_cache: dict[tuple[int, int], tuple[np.ndarray, np.ndarray, csr_array]] = {}
 
         self.source_input_path = Path(source_input_path)
         self.target_input_path = Path(target_input_path)
@@ -179,15 +192,39 @@ class NetworkComparator:
     def run(self, num_modes: int = 20) -> None:
         logging.info(f"Residue Pairs: {self.residue_pairs}")
 
-        self._process_quantify_changes(num_modes=num_modes)
+        total_stages = 5 if self.residue_pairs else 4
+        pair_label = f"{self.source_pdb_name} vs {self.target_pdb_name}"
+        tracker = ProgressTracker(
+            module="NetworkComparator",
+            total_items=total_stages,
+            stages_per_item=1,
+            progress_callback=self.progress_callback,
+            show_progress=self.show_progress,
+            cancel_event=self.cancel_event,
+        )
+        tracker.start(total_items=total_stages, stages_per_item=1)
+        try:
+            tracker.update(1, pair_label, "Comparing Edges", 1, total_stages, advance=0)
+            self._compare_edges()
 
-        self._process_graph_signal_processing()
+            tracker.update(2, pair_label, "Comparing Centrality", 2, total_stages, advance=1)
+            self._compare_centrality()
 
-        if self.residue_pairs:
-            self._process_communication_path_efficiency()
+            tracker.update(3, pair_label, "Community Structure Analysis", 3, total_stages, advance=1)
+            self._community_structure_analysis(num_modes=num_modes)
 
-        logging.info(f'{"*" * 30} f"{"[NetworkComparator] Module".upper()} ENDS" {"*" * 30}')
-        logging_config.save_logs(output_dir=str(self.output_path))
+            tracker.update(4, pair_label, "Graph Signal Processing & Hubs", 4, total_stages, advance=1)
+            self._process_graph_signal_processing(num_modes=num_modes)
+
+            if self.residue_pairs:
+                tracker.update(5, pair_label, "Communication Path Efficiency", 5, total_stages, advance=1)
+                self._process_communication_path_efficiency()
+
+            logging.info(f'{"*" * 30} f"{"[NetworkComparator] Module".upper()} ENDS" {"*" * 30}')
+            logging_config.save_logs(output_dir=str(self.output_path))
+            tracker.finish(message="Comparison completed")
+        finally:
+            tracker.close()
 
     @log_with_stars("Communication Path Efficiency Analyzer")
     @log_time("Communication Path Efficiency Analyzer")
@@ -938,6 +975,9 @@ class NetworkComparator:
         return sorted(node_ids)
 
     def _compute_modes(self, network: nx.Graph, num_modes: int) -> tuple[np.ndarray, np.ndarray, csr_array] | None:
+        cache_key = (id(network), num_modes)
+        if cache_key in self._modes_cache:
+            return self._modes_cache[cache_key]
 
         nodes = self._get_node_ids(network)
 
@@ -948,15 +988,13 @@ class NetworkComparator:
             return
 
         k = num_modes + 1
-        eigen_values, eigen_vectors = eigsh(laplacian, k=k, which="SM")
-
-        idx = np.argsort(eigen_values)
-        eigen_values = eigen_values[idx]
-        eigen_vectors = eigen_vectors[:, idx]
+        eigen_values, eigen_vectors = compute_laplacian_eigenmodes(laplacian, k=k, device=self.device)
 
         spectral_modes = eigen_vectors[:, 1:k]  # Fiedler +  {num_modes-1} more num_modes included
 
-        return spectral_modes, eigen_values[1:k], laplacian
+        result = (spectral_modes, eigen_values[1:k], laplacian)
+        self._modes_cache[cache_key] = result
+        return result
 
     def _save_eigen_vectors_and_values(self, spectral_modes: np.ndarray, eigen_values: np.ndarray = None,
                                        prefix: str = "source"):
@@ -1491,6 +1529,18 @@ def build_parser() -> argparse.ArgumentParser:
             "The trivial zero eigenvalue is excluded."
         )
     )
+    parser.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable terminal progress bar output."
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        choices=["auto", "cpu", "cuda"],
+        default="auto",
+        help="Compute backend device: 'auto' (CUDA GPU if available), 'cpu', or 'cuda'."
+    )
 
     return parser
 
@@ -1504,7 +1554,9 @@ def main(argv=None):
         source_input_path=args.source_input_path,
         target_input_path=args.target_input_path,
         output_path=args.output_path,
-        residue_pairs=residue_pairs
+        residue_pairs=residue_pairs,
+        show_progress=not args.no_progress,
+        device=args.device,
     )
     comparator.run(num_modes=args.num_modes)
 
