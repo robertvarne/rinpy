@@ -217,3 +217,112 @@ def test_resolve_device_validation():
     assert resolve_device("auto") in ("cpu", "cuda")
     with pytest.raises(ValueError):
         resolve_device("invalid_backend")
+
+
+def _make_disconnected_pdb(src_pdb: Path, dst_pdb: Path) -> None:
+    """Create a valid PDB with one stray residue placed far (>4.5 A) from the protein."""
+    lines = src_pdb.read_text(encoding="utf-8", errors="ignore").splitlines()
+    stray_atom = (
+        "ATOM  99999  CA  ALA A 999     500.000 500.000 500.000  1.00 20.00           C  "
+    )
+    out_lines = []
+    inserted = False
+    for ln in lines:
+        if ln.startswith("END") and not inserted:
+            out_lines.append(stray_atom)
+            inserted = True
+        out_lines.append(ln)
+    if not inserted:
+        out_lines.append(stray_atom)
+        out_lines.append("END")
+    dst_pdb.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+
+
+def test_disconnected_pdb_isolated_and_reported(tmp_path: Path):
+    """Verify a PDB with a detached residue does not crash the batch and is reported accurately."""
+    in_dir = tmp_path / "mixed_in"
+    in_dir.mkdir()
+    shutil.copy(KRAS_INPUT_DIR / "3GFT.pdb", in_dir / "3GFT.pdb")
+    shutil.copy(KRAS_INPUT_DIR / "4DSN.pdb", in_dir / "4DSN.pdb")
+    _make_disconnected_pdb(KRAS_INPUT_DIR / "3GFT.pdb", in_dir / "BROKEN_DETACHED.pdb")
+
+    calc_opts = {
+        "remove_hydrogen": {"is_checked": True, "value": 0},
+        "betweenness": {"is_checked": True, "value": 5},
+        "closeness": {"is_checked": False, "value": 10},
+        "degree": {"is_checked": False, "value": 10},
+        "cluster_number": {"is_checked": True, "value": 2},
+        "cutoff": {"is_checked": True, "value": 4.5},
+    }
+
+    out_dir = tmp_path / "mixed_out"
+    rin = RINProcess(
+        input_path=str(in_dir),
+        output_path=str(out_dir),
+        calculation_options=calc_opts,
+        show_progress=False,
+        device="cpu",
+        parallel_pdbs=2,
+        continue_on_error=True,
+    )
+    assert rin.start_process() is True
+    assert rin.success_pdb_ids == ["3GFT", "4DSN"]
+    assert len(rin.failed_pdbs) == 1
+    assert rin.failed_pdbs[0]["pdb_name"] == "BROKEN_DETACHED"
+    assert rin.failed_pdbs[0]["error_type"] == "DisconnectedGraphError"
+    assert "ALA A:999" in rin.failed_pdbs[0]["reason"]
+
+    report_csv = out_dir / "failed_pdbs_report.csv"
+    assert report_csv.exists()
+    report_df = pd.read_csv(report_csv)
+    assert list(report_df["pdb_name"]) == ["BROKEN_DETACHED"]
+    assert "ALA A:999" in report_df.loc[0, "reason"]
+
+    # Ensemble output for healthy PDBs must still succeed
+    assert (out_dir / "frequency_betweenness_high_percentage.csv").exists()
+
+
+def test_resume_skips_already_completed_pdbs(tmp_path: Path):
+    """Verify resume=True skips already completed PDBs and still builds full ensemble outputs."""
+    in_dir = tmp_path / "resume_in"
+    in_dir.mkdir()
+    shutil.copy(KRAS_INPUT_DIR / "3GFT.pdb", in_dir / "3GFT.pdb")
+
+    calc_opts = {
+        "remove_hydrogen": {"is_checked": True, "value": 0},
+        "betweenness": {"is_checked": True, "value": 5},
+        "closeness": {"is_checked": False, "value": 10},
+        "degree": {"is_checked": False, "value": 10},
+        "cluster_number": {"is_checked": True, "value": 2},
+        "cutoff": {"is_checked": True, "value": 4.5},
+    }
+
+    out_dir = tmp_path / "resume_out"
+    rin1 = RINProcess(
+        input_path=str(in_dir),
+        output_path=str(out_dir),
+        calculation_options=calc_opts,
+        show_progress=False,
+        device="cpu",
+        parallel_pdbs=1,
+    )
+    assert rin1.start_process() is True
+    edges_3gft = out_dir / "3GFT" / "3GFT_residue_edges.csv"
+    mtime_before = edges_3gft.stat().st_mtime_ns
+
+    # Now add a second PDB and resume
+    shutil.copy(KRAS_INPUT_DIR / "4DSN.pdb", in_dir / "4DSN.pdb")
+    rin2 = RINProcess(
+        input_path=str(in_dir),
+        output_path=str(out_dir),
+        calculation_options=calc_opts,
+        show_progress=False,
+        device="cpu",
+        parallel_pdbs=2,
+        resume=True,
+    )
+    assert rin2.start_process() is True
+    assert rin2.resumed_pdb_ids == ["3GFT"]
+    assert rin2.success_pdb_ids == ["3GFT", "4DSN"]
+    assert edges_3gft.stat().st_mtime_ns == mtime_before
+    assert (out_dir / "frequency_betweenness_high_percentage.csv").exists()

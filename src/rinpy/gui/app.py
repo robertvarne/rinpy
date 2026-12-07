@@ -117,7 +117,7 @@ class RINWorker(QThread):
     """Background worker thread for executing RINProcess or NetworkComparator."""
 
     progress_updated = Signal(object)  # ProgressEvent
-    finished_ok = Signal(str)
+    finished_ok = Signal(str, bool)  # (summary_message, has_failed_pdbs)
     cancelled = Signal(str)
     failed = Signal(str)
 
@@ -140,7 +140,28 @@ class RINWorker(QThread):
                     cancel_event=self.cancel_event,
                 )
                 rin.start_process()
-                self.finished_ok.emit("RIN processing completed successfully.")
+                n_ok = len(rin.success_pdb_ids)
+                n_resumed = len(rin.resumed_pdb_ids)
+                n_fail = len(rin.failed_pdbs)
+                msg = f"RIN processing finished: {n_ok} succeeded"
+                if n_resumed > 0:
+                    msg += f" ({n_resumed} resumed)"
+                if n_fail > 0:
+                    preview_lines = [
+                        f"  - {e['pdb_name']} ({e['error_type']}): {e['reason']}"
+                        for e in rin.failed_pdbs[:8]
+                    ]
+                    if n_fail > 8:
+                        preview_lines.append(f"  ... (+{n_fail - 8} more)")
+                    report_file = Path(self.kwargs["output_path"]) / "failed_pdbs_report.csv"
+                    msg += (
+                        f", {n_fail} failed/skipped.\n\n"
+                        f"Failed PDBs:\n" + "\n".join(preview_lines) + "\n\n"
+                        f"Full report saved to:\n{report_file}"
+                    )
+                else:
+                    msg += " with 0 errors."
+                self.finished_ok.emit(msg, n_fail > 0)
             elif self.mode == "compare":
                 num_modes = self.kwargs.pop("num_modes", 20)
                 comparator = NetworkComparator(
@@ -150,7 +171,7 @@ class RINWorker(QThread):
                     cancel_event=self.cancel_event,
                 )
                 comparator.run(num_modes=num_modes)
-                self.finished_ok.emit("Network comparison completed successfully.")
+                self.finished_ok.emit("Network comparison completed successfully.", False)
             else:
                 raise ValueError(f"Unknown worker mode: {self.mode}")
         except ProcessCancelledError as exc:
@@ -171,6 +192,7 @@ class RinPyMainWindow(QMainWindow):
         self._hetatm_cache: dict[str, list[tuple[str, int, str, str]]] = {}
         self._selected_hetatms: dict[str, set[tuple[str, int, str, str]]] = {}
         self._current_pdb_stem: Optional[str] = None
+        self._last_output_path: Optional[str] = None
         self._worker: Optional[RINWorker] = None
         self._cancel_event: Optional[threading.Event] = None
 
@@ -290,6 +312,10 @@ class RinPyMainWindow(QMainWindow):
         btn_row.addWidget(self.cancel_btn)
 
         btn_row.addStretch(1)
+
+        self.open_output_btn = QPushButton("Open Output Folder")
+        self.open_output_btn.clicked.connect(self._on_open_output_folder)
+        btn_row.addWidget(self.open_output_btn)
 
         self.clear_log_btn = QPushButton("Clear Log")
         self.clear_log_btn.clicked.connect(self.log_view.clear)
@@ -417,6 +443,19 @@ class RinPyMainWindow(QMainWindow):
         self.gpu_batch_spin.setValue(6)
         self.gpu_batch_spin.setToolTip("Number of PDB files grouped per CUDA GPU contact batch.")
         form.addRow(QLabel("GPU Batch Size:"), self.gpu_batch_spin)
+
+        self.resume_cb = QCheckBox("Resume (Skip already completed PDBs)")
+        self.resume_cb.setChecked(False)
+        self.resume_cb.setToolTip("Skip PDBs whose outputs already exist in the output folder.")
+        form.addRow(self.resume_cb)
+
+        self.continue_on_error_cb = QCheckBox("Skip failed/disconnected PDBs & continue")
+        self.continue_on_error_cb.setChecked(True)
+        self.continue_on_error_cb.setToolTip(
+            "Isolate problematic PDBs (e.g., detached residues > cutoff), save failed_pdbs_report.csv, "
+            "and continue processing remaining structures."
+        )
+        form.addRow(self.continue_on_error_cb)
 
         splitter.addWidget(config_group)
 
@@ -662,7 +701,10 @@ class RinPyMainWindow(QMainWindow):
                 device=selected_device,
                 parallel_pdbs=int(self.parallel_pdbs_spin.value()),
                 gpu_batch_size=int(self.gpu_batch_spin.value()),
+                resume=self.resume_cb.isChecked(),
+                continue_on_error=self.continue_on_error_cb.isChecked(),
             )
+            self._last_output_path = output_path
             self._launch_worker("rin", kwargs)
         else:
             # Network Comparator
@@ -693,6 +735,7 @@ class RinPyMainWindow(QMainWindow):
                 num_modes=int(self.cmp_modes_spin.value()),
                 device=cmp_device,
             )
+            self._last_output_path = out
             self._launch_worker("compare", kwargs)
 
     def _launch_worker(self, mode: str, kwargs: dict) -> None:
@@ -733,11 +776,15 @@ class RinPyMainWindow(QMainWindow):
         self.mode_tabs.setEnabled(True)
         self.device_combo.setEnabled(True)
 
-    def _on_worker_finished(self, message: str) -> None:
+    def _on_worker_finished(self, message: str, has_failed: bool) -> None:
         self.progress_bar.setValue(1000)
-        self.progress_pdb_label.setText(message)
+        first_line = message.splitlines()[0] if message else "Completed"
+        self.progress_pdb_label.setText(first_line)
         self._reset_controls()
-        QMessageBox.information(self, "Completed", message)
+        if has_failed:
+            QMessageBox.warning(self, "Completed with Skipped/Failed PDBs", message)
+        else:
+            QMessageBox.information(self, "Completed", message)
 
     def _on_worker_cancelled(self, message: str) -> None:
         self.progress_pdb_label.setText(f"Cancelled: {message}")
@@ -754,6 +801,23 @@ class RinPyMainWindow(QMainWindow):
             self._cancel_event.set()
             self.cancel_btn.setEnabled(False)
             self.progress_pdb_label.setText("Cancellation requested — stopping after current step...")
+
+    def _on_open_output_folder(self) -> None:
+        target = self._last_output_path
+        if not target:
+            target = (
+                self.output_folder_edit.text().strip()
+                if self.mode_tabs.currentIndex() == 0
+                else self.cmp_output_edit.text().strip()
+            )
+        if target and os.path.isdir(target):
+            QDesktopServices.openUrl(QUrl.fromLocalFile(os.path.abspath(target)))
+        else:
+            QMessageBox.information(
+                self,
+                "Output Folder Not Found",
+                "Please select or generate an existing output folder first.",
+            )
 
     def _on_save_log(self) -> None:
         path, _ = QFileDialog.getSaveFileName(self, "Save Execution Log", "rinpy_log.txt", "Text Files (*.txt)")

@@ -32,6 +32,31 @@ from rinpy.utils import CentralityType
 _HINGE_MODES_DIR = "hinge_modes"
 
 
+class DisconnectedGraphError(ValueError):
+    """Raised when a residue interaction network has multiple disconnected components."""
+
+    def __init__(
+        self,
+        pdb_name: str,
+        component_sizes: list[int],
+        detached_residues: list[str],
+    ) -> None:
+        self.pdb_name = pdb_name
+        self.component_sizes = component_sizes
+        self.detached_residues = detached_residues
+        preview = ", ".join(detached_residues[:15])
+        if len(detached_residues) > 15:
+            preview += f", ... (+{len(detached_residues) - 15} more)"
+        msg = (
+            f"Disconnected graph in '{pdb_name}': {len(component_sizes)} connected components "
+            f"(sizes={component_sizes}). Detached/isolated residue(s) outside cutoff: [{preview}]."
+        )
+        super().__init__(msg)
+
+    def __reduce__(self):
+        return (self.__class__, (self.pdb_name, self.component_sizes, self.detached_residues))
+
+
 class HingeAnalyzer:
     """
        Performing graph spectral analysis for the generated network of a protein structure to obtain hinge residues
@@ -66,7 +91,16 @@ class HingeAnalyzer:
 
         utils.create_folder_not_exists(self.destination_output_path / self.pdb_name / _HINGE_MODES_DIR)
 
-    def _compute_laplacian_modes(self, num_modes: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    def _format_node_label(self, node_id: int) -> str:
+        info = self.actual_residue_number_map.get(node_id) if self.actual_residue_number_map else None
+        if info:
+            res_name, chain_id, res_num, ins, seg_id = info[:5]
+            ins_str = str(ins) if ins not in (None, "", "''") else ""
+            seg_str = f"({seg_id})" if seg_id not in (None, "", "''") else ""
+            return f"{res_name} {chain_id}:{res_num}{ins_str}{seg_str}"
+        return f"Node#{node_id}"
+
+    def _compute_laplacian_modes(self, num_modes: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """computes the eigenvalues and eigenvectors of the graph laplacian, then computes spectral nodes
             excluding trivial eigenvector
         """
@@ -74,11 +108,24 @@ class HingeAnalyzer:
         laplacian = nx.laplacian_matrix(self.graph, nodelist=nodes).astype(float)
 
         if not nx.is_connected(self.graph):
-            logging.error("Graph must be connected for spectral partitioning.")
-            logging.info("Graph must be connected for spectral partitioning.")
-            return
+            components = sorted(nx.connected_components(self.graph), key=len, reverse=True)
+            component_sizes = [len(c) for c in components]
+            detached_nodes = sorted(n for comp in components[1:] for n in comp)
+            detached_labels = [self._format_node_label(n) for n in detached_nodes]
+            err = DisconnectedGraphError(
+                pdb_name=self.pdb_name,
+                component_sizes=component_sizes,
+                detached_residues=detached_labels,
+            )
+            logging.error(str(err))
+            raise err
 
         k = num_modes + 1
+        if len(nodes) <= k:
+            raise ValueError(
+                f"Structure '{self.pdb_name}' has only {len(nodes)} residues, "
+                f"which is too small for num_modes={num_modes} (needs at least {k + 1} residues)."
+            )
         eigen_values, eigen_vectors = compute_laplacian_eigenmodes(laplacian, k=k, device=self.device)
 
         fiedler_vector = eigen_vectors[:, 1].real

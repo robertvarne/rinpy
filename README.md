@@ -87,13 +87,16 @@ rinpy --input_path INPUT_PATH \
 - `--parallel_pdbs N`: Number of PDB structures analyzed concurrently across a persistent worker pool (default: `auto`, up to 6).
 - `--gpu_batch_size N`: Number of PDB structures grouped per batched CUDA contact calculation (default: `6`).
 - `--no-progress`: Disable terminal progress bar output. Programmatic callers can pass `progress_callback` and `cancel_event` to `RINProcess` and `NetworkComparator`.
+- `--resume`: Skip PDB structures that already have complete outputs in `--output_path` and resume interrupted batch runs (final ensemble quantile outputs still include all resumed + newly computed PDBs).
+- `--stop-on-error`: Abort immediately if a PDB fails instead of isolating the error into `failed_pdbs_report.csv` and continuing.
 
 #### Summary of Experimental Fork Changes & Benchmark
 - **Real-time Progress & Cancellation:** Added `ProgressTracker` / `ProgressEvent` (`tqdm` CLI progress bar + GUI progress bar with PDB counter, stage, elapsed time, ETA, and cancel support).
+- **Resilient Batch Execution, Resume & Disconnected-Residue Diagnostics:** Isolated per-PDB failures (including `DisconnectedGraphError`, which pinpoints the exact detached/stray residues outside cutoff such as `ALA A:999`), writes `failed_pdbs_report.csv` without crashing the batch, and supports `--resume` to skip already-completed PDBs.
 - **Batched CUDA GPU & Fast CPU Backends:** Replaced per-pair multiprocessing pickle overhead with VRAM-safe batched/tiled PyTorch CUDA (`torch.cdist`) and $O(N \log N)$ `scipy.spatial.cKDTree` CPU fallback, plus Laplacian eigenvalue caching in `NetworkComparator`.
 - **Parallel Multi-PDB Pipeline:** Persistent `ProcessPoolExecutor` analyzing up to 6 PDBs concurrently without nested per-PDB Windows process spawning.
 - **Plotting & Memory Optimizations:** Vectorized 2D hinge cluster edge rendering with Matplotlib `LineCollection` and closed unclosed figures (`plt.close()`) to prevent memory accumulation in large ensembles.
-- **Open-Source PySide6 GUI & Launchers:** Added `rinpy gui` with clickable Windows (`.bat`) and Linux (`.sh` + desktop entry) launchers.
+- **Open-Source PySide6 GUI & Launchers:** Added `rinpy gui` with clickable Windows (`.bat`) and Linux (`.sh` + desktop entry) launchers, **Resume** / **Skip failed PDBs** options, and an **Open Output Folder** button.
 
 **202-PDB KRAS Case Study Benchmark (RTX 3050 Ti Laptop 4 GB VRAM, 12-thread CPU, all 2D/3D plots & ensemble outputs enabled):**
 

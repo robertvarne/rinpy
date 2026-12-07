@@ -6,6 +6,7 @@
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
+import csv
 import glob
 import json
 import logging
@@ -59,53 +60,69 @@ def _analyze_single_pdb_worker(job: dict) -> dict:
     output_path = job["output_path"]
     calculation_options = job["calculation_options"]
     actual_residue_number_map = job["actual_residue_number_map"]
+    current_stage = "Centrality Analyzer"
 
-    ca = CentralityAnalyzer(
-        pdb_name=pdb_name,
-        number_of_amino_acid=number_of_amino_acid,
-        destination_output_path=output_path,
-        calculation_options=calculation_options,
-        actual_residue_number_map=actual_residue_number_map,
-        device="cpu",
-    )
-    ca.build_network()
-    ca.calculate_all_scores(use_parallel=False)
+    try:
+        ca = CentralityAnalyzer(
+            pdb_name=pdb_name,
+            number_of_amino_acid=number_of_amino_acid,
+            destination_output_path=output_path,
+            calculation_options=calculation_options,
+            actual_residue_number_map=actual_residue_number_map,
+            device="cpu",
+        )
+        ca.build_network()
+        ca.calculate_all_scores(use_parallel=False)
 
-    cpm = CentralityPdbMapper(
-        graph=ca.graph,
-        pdb_name=pdb_name,
-        destination_output_path=output_path,
-        calculation_options=calculation_options,
-    )
-    cpm.process()
+        current_stage = "Centrality PDB Mapper"
+        cpm = CentralityPdbMapper(
+            graph=ca.graph,
+            pdb_name=pdb_name,
+            destination_output_path=output_path,
+            calculation_options=calculation_options,
+        )
+        cpm.process()
 
-    ca.calculate_quantiles(use_parallel=False)
+        current_stage = "Quantile Analyzer"
+        ca.calculate_quantiles(use_parallel=False)
 
-    hc = HingeAnalyzer(
-        graph=ca.graph,
-        pdb_name=pdb_name,
-        destination_output_path=output_path,
-        actual_residue_number_map=actual_residue_number_map,
-        device="cpu",
-    )
-    nums_cluster = None
-    if _CLUSTER_NUMBER in calculation_options and calculation_options[_CLUSTER_NUMBER][IS_CHECKED]:
-        nums_cluster = calculation_options[_CLUSTER_NUMBER][VALUE]
-    hc.compute_hinge_residues_with_sign(num_modes=nums_cluster)
+        current_stage = "Hinge Residues Analyzer"
+        hc = HingeAnalyzer(
+            graph=ca.graph,
+            pdb_name=pdb_name,
+            destination_output_path=output_path,
+            actual_residue_number_map=actual_residue_number_map,
+            device="cpu",
+        )
+        nums_cluster = None
+        if _CLUSTER_NUMBER in calculation_options and calculation_options[_CLUSTER_NUMBER][IS_CHECKED]:
+            nums_cluster = calculation_options[_CLUSTER_NUMBER][VALUE]
+        hc.compute_hinge_residues_with_sign(num_modes=nums_cluster)
 
-    bet_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}')
-    clos_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}')
-    deg_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}')
+        bet_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}')
+        clos_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}')
+        deg_file = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}')
 
-    return {
-        "order_idx": job["order_idx"],
-        "pdb_name": pdb_name,
-        "number_of_amino_acid": number_of_amino_acid,
-        "bet_file": bet_file,
-        "clos_file": clos_file,
-        "deg_file": deg_file,
-        "elapsed_sec": time.perf_counter() - t0,
-    }
+        return {
+            "ok": True,
+            "order_idx": job["order_idx"],
+            "pdb_name": pdb_name,
+            "number_of_amino_acid": number_of_amino_acid,
+            "bet_file": bet_file,
+            "clos_file": clos_file,
+            "deg_file": deg_file,
+            "elapsed_sec": time.perf_counter() - t0,
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "order_idx": job["order_idx"],
+            "pdb_name": pdb_name,
+            "stage": current_stage,
+            "error_type": type(exc).__name__,
+            "reason": str(exc),
+            "elapsed_sec": time.perf_counter() - t0,
+        }
 
 
 class RINProcess:
@@ -151,7 +168,8 @@ class RINProcess:
                  stride=1, calculation_options=None, ligand_dict=None, num_workers: int = None,
                  progress_callback: ProgressCallback | None = None, show_progress: bool = True,
                  cancel_event=None, device: str = "auto",
-                 parallel_pdbs: int | None = None, gpu_batch_size: int = 6):
+                 parallel_pdbs: int | None = None, gpu_batch_size: int = 6,
+                 resume: bool = False, continue_on_error: bool = True):
 
         if not RINProcess._fonts_initialized:
             load_fonts_once()
@@ -176,9 +194,15 @@ class RINProcess:
         self.resolved_device = resolve_device(device)
         self.parallel_pdbs = parallel_pdbs
         self.gpu_batch_size = max(1, int(gpu_batch_size))
+        self.resume = bool(resume)
+        self.continue_on_error = bool(continue_on_error)
+        self.failed_pdbs: list[dict] = []
+        self.resumed_pdb_ids: list[str] = []
+        self.success_pdb_ids: list[str] = []
         logging.info(
             f"RINProcess compute device: requested='{self.device}' -> active='{self.resolved_device}' "
-            f"({get_device_info().label}) | parallel_pdbs={self.parallel_pdbs} | gpu_batch_size={self.gpu_batch_size}"
+            f"({get_device_info().label}) | parallel_pdbs={self.parallel_pdbs} | "
+            f"gpu_batch_size={self.gpu_batch_size} | resume={self.resume} | continue_on_error={self.continue_on_error}"
         )
 
         self.calculation_options = calculation_options
@@ -378,8 +402,10 @@ class RINProcess:
                 pdb_code = input_pdb_path.stem
                 destination_path = os.path.join(output_path, pdb_code)
                 create_folder_not_exists(destination_path)
-                shutil.copy(input_pdb, destination_path)
-                output_path_pdb_ids.append(os.path.join(destination_path, input_pdb_path.name))
+                dest_pdb_file = os.path.join(destination_path, input_pdb_path.name)
+                if not (self.resume and os.path.exists(dest_pdb_file)):
+                    shutil.copy(input_pdb, destination_path)
+                output_path_pdb_ids.append(dest_pdb_file)
         elif pdb_ids is not None and pdb_ids:
             logging.info(f"fetch_pdb_ids: {self.pdb_ids}")
             fetch_pdb_ids = [x.strip() for x in self.pdb_ids.split(',')]
@@ -396,20 +422,83 @@ class RINProcess:
         return output_path_pdb_ids
 
     @staticmethod
+    def _is_pdb_completed(output_path: str, pdb_name: str, calculation_options: dict) -> tuple[bool, int]:
+        """
+        Check whether a PDB already has complete, non-empty outputs in `output_path/pdb_name`.
+        Returns (is_completed, residue_count).
+        """
+        pdb_dir = Path(output_path) / pdb_name
+        if not pdb_dir.is_dir():
+            return False, 0
+
+        edges_file = pdb_dir / f"{pdb_name}_{RESIDUE_EDGES_FILE}"
+        coords_file = pdb_dir / f"{pdb_name}_{RESIDUE_AVERAGE_COORDINATES_FILE}"
+        eigenvectors_file = pdb_dir / "hinge_modes" / f"{pdb_name}_eigenvectors{CSV_EXT}"
+        graphmls = list(pdb_dir.glob(f"{pdb_name}_*_network.graphml"))
+
+        required = [edges_file, coords_file, eigenvectors_file]
+        for ctype in (CentralityType.BET, CentralityType.CLOS, CentralityType.DEG):
+            opt = calculation_options.get(ctype.display_name, {})
+            if opt.get(IS_CHECKED):
+                required.append(pdb_dir / f"{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=ctype.display_name)}")
+
+        if not graphmls or not all(p.is_file() and p.stat().st_size > 0 for p in required):
+            return False, 0
+
+        try:
+            with coords_file.open("r", encoding="utf-8", errors="ignore") as f:
+                residue_count = sum(1 for line in f if line.strip())
+        except OSError:
+            return False, 0
+        return True, residue_count
+
+    @staticmethod
+    def _write_failed_pdbs_report(output_path: str, failed_pdbs: list[dict]) -> Path | None:
+        """Write failed/skipped PDB diagnostics to `failed_pdbs_report.csv` if any failed."""
+        report_path = Path(output_path) / "failed_pdbs_report.csv"
+        if not failed_pdbs:
+            if report_path.exists():
+                try:
+                    report_path.unlink()
+                except OSError:
+                    pass
+            return None
+
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        with report_path.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=["pdb_name", "stage", "error_type", "reason"])
+            writer.writeheader()
+            for entry in failed_pdbs:
+                writer.writerow(entry)
+
+        logging.warning(f"Failed PDB diagnostics saved to: {report_path} ({len(failed_pdbs)} PDB(s))")
+        for entry in failed_pdbs:
+            logging.warning(
+                f"  [FAILED] {entry['pdb_name']} | stage={entry['stage']} | "
+                f"{entry['error_type']}: {entry['reason']}"
+            )
+        return report_path
+
+    @staticmethod
     @log_with_stars("Process Summary")
     def _print_summary(not_processed_pdb_ids, output_path, success_pdb_ids, total_amino_acids_map,
-                       total_start_time):
+                       total_start_time, resumed_pdb_ids=None, failed_pdbs=None):
+        resumed_pdb_ids = resumed_pdb_ids or []
+        failed_pdbs = failed_pdbs or []
         total_pdb_ids = len(success_pdb_ids) + len(not_processed_pdb_ids)
         logging.info(
             f"PDB processing summary: "
-            f"{len(success_pdb_ids)} out of {total_pdb_ids} PDB structures were successfully processed; "
-            f"{len(not_processed_pdb_ids)} structures were skipped because edge weights could not be constructed."
+            f"{len(success_pdb_ids)} out of {total_pdb_ids} PDB structures succeeded "
+            f"({len(resumed_pdb_ids)} resumed from existing outputs); "
+            f"{len(not_processed_pdb_ids)} structures were skipped or failed."
         )
         if not_processed_pdb_ids:
             logging.info(
                 f"{len(not_processed_pdb_ids)} PDB structures were not processed: "
                 f"{', '.join(not_processed_pdb_ids)}"
             )
+        if failed_pdbs:
+            RINProcess._write_failed_pdbs_report(output_path, failed_pdbs)
         logging.info(
             f"Total PDBs: {len(total_amino_acids_map)}, Total amino acids: {sum(total_amino_acids_map.values())}")
         total_end_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
@@ -462,7 +551,41 @@ class RINProcess:
                 cutoff_value = option[VALUE]
 
         ready_jobs: list[dict] = []
+        completed_results: list[dict] = []
         not_processed_pdb_ids: list[str] = []
+        failed_pdbs: list[dict] = []
+        resumed_pdb_ids: list[str] = []
+
+        # Filter out already-completed PDBs when resume=True
+        pending_entries: list[tuple[int, str]] = []
+        for order_idx, pdb_file_path in enumerate(output_path_pdb_ids):
+            pdb_name = Path(str(pdb_file_path)).stem
+            if self.resume:
+                is_done, res_count = self._is_pdb_completed(output_path, pdb_name, self.calculation_options)
+                if is_done:
+                    resumed_pdb_ids.append(pdb_name)
+                    completed_results.append(
+                        {
+                            "order_idx": order_idx,
+                            "pdb_name": pdb_name,
+                            "number_of_amino_acid": res_count,
+                            "bet_file": os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}'),
+                            "clos_file": os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}'),
+                            "deg_file": os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}'),
+                            "elapsed_sec": 0.0,
+                        }
+                    )
+                    logging.info(f"[RESUME] Skipping already completed PDB: {pdb_name}")
+                    tracker.update(
+                        current_item=order_idx + 1,
+                        item_name=pdb_name.upper(),
+                        stage="Resumed (already completed)",
+                        stage_index=stages_per_pdb,
+                        total_stages=stages_per_pdb,
+                        advance=stages_per_pdb,
+                    )
+                    continue
+            pending_entries.append((order_idx, pdb_file_path))
 
         try:
             # --- Stage 1: Batched Residue Network Building (single GPU context) ---
@@ -474,38 +597,62 @@ class RINProcess:
                 else "CPU cKDTree Network Builder"
             )
             logging.info(
-                f"Stage 1: Building residue networks for {total_pdbs} PDBs "
-                f"(device={self.resolved_device}, batch_size={batch_size})..."
+                f"Stage 1: Building residue networks for {len(pending_entries)} pending PDBs "
+                f"({len(resumed_pdb_ids)} resumed, device={self.resolved_device}, batch_size={batch_size})..."
             )
 
-            for batch_start in range(0, total_pdbs, batch_size):
+            for batch_start in range(0, len(pending_entries), batch_size):
                 tracker.check_cancelled()
-                batch_paths = output_path_pdb_ids[batch_start:batch_start + batch_size]
+                batch_slice = pending_entries[batch_start:batch_start + batch_size]
                 builders: list[tuple[int, str, ResidueNetworkBuilder]] = []
                 batch_arrays: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
 
-                for offset, pdb_file_path in enumerate(batch_paths):
-                    order_idx = batch_start + offset
+                for order_idx, pdb_file_path in batch_slice:
                     pdb_name = Path(str(pdb_file_path)).stem
                     het_atom_list = (
                         self.ligand_dict[pdb_name]
                         if self.ligand_dict is not None and pdb_name in self.ligand_dict
                         else None
                     )
-                    rgb = ResidueNetworkBuilder(
-                        pdb_name=pdb_name,
-                        pdb_path=pdb_file_path,
-                        use_preprocess=True,
-                        cutoff=cutoff_value,
-                        destination_output_path=output_path,
-                        het_atom_list=het_atom_list,
-                        remove_hydrogen=self.calculation_options[REMOVE_HYDROGEN][IS_CHECKED],
-                        num_workers=self.num_workers,
-                        device=self.device,
-                    )
-                    all_coords, all_res_idx, atom_counts_arr, _, _ = rgb.prepare_contact_data()
-                    builders.append((order_idx, pdb_name, rgb))
-                    batch_arrays.append((all_coords, all_res_idx, atom_counts_arr))
+                    try:
+                        rgb = ResidueNetworkBuilder(
+                            pdb_name=pdb_name,
+                            pdb_path=pdb_file_path,
+                            use_preprocess=True,
+                            cutoff=cutoff_value,
+                            destination_output_path=output_path,
+                            het_atom_list=het_atom_list,
+                            remove_hydrogen=self.calculation_options[REMOVE_HYDROGEN][IS_CHECKED],
+                            num_workers=self.num_workers,
+                            device=self.device,
+                        )
+                        all_coords, all_res_idx, atom_counts_arr, _, _ = rgb.prepare_contact_data()
+                        builders.append((order_idx, pdb_name, rgb))
+                        batch_arrays.append((all_coords, all_res_idx, atom_counts_arr))
+                    except Exception as exc:
+                        if not self.continue_on_error:
+                            raise
+                        logging.error(f"[FAILED] {pdb_name} during Residue Network Builder: {exc}")
+                        not_processed_pdb_ids.append(pdb_name)
+                        failed_pdbs.append(
+                            {
+                                "pdb_name": pdb_name,
+                                "stage": "Residue Network Builder",
+                                "error_type": type(exc).__name__,
+                                "reason": str(exc),
+                            }
+                        )
+                        tracker.update(
+                            current_item=order_idx + 1,
+                            item_name=pdb_name.upper(),
+                            stage="Failed (skipped)",
+                            stage_index=stages_per_pdb,
+                            total_stages=stages_per_pdb,
+                            advance=stages_per_pdb,
+                        )
+
+                if not builders:
+                    continue
 
                 aff_t0 = time.perf_counter()
                 if self.resolved_device == "cuda":
@@ -553,11 +700,17 @@ class RINProcess:
                 for (order_idx, pdb_name, rgb), edges in zip(builders, batch_edges):
                     is_success = rgb.save_edges(edges)
                     if not is_success:
-                        logging.warning(
-                            f"{pdb_name}: No residue–residue interactions were detected "
-                            f"within cutoff (<= {rgb.cutoff} Å). Skipped."
-                        )
+                        msg = f"No residue-residue interactions detected within cutoff (<= {rgb.cutoff} A)."
+                        logging.warning(f"{pdb_name}: {msg} Skipped.")
                         not_processed_pdb_ids.append(pdb_name)
+                        failed_pdbs.append(
+                            {
+                                "pdb_name": pdb_name,
+                                "stage": "Residue Network Builder",
+                                "error_type": "NoContactsError",
+                                "reason": msg,
+                            }
+                        )
                         tracker.update(
                             current_item=order_idx + 1,
                             item_name=pdb_name.upper(),
@@ -589,12 +742,11 @@ class RINProcess:
 
             logging.info(
                 f"Stage 1 (All Residue Networks) Duration: {time.perf_counter() - stage1_t0:.2f} seconds "
-                f"({len(ready_jobs)}/{total_pdbs} ready)"
+                f"({len(ready_jobs)}/{len(pending_entries)} ready)"
             )
 
             # --- Stage 2: Persistent ProcessPoolExecutor over PDBs ---
             stage2_t0 = time.perf_counter()
-            completed_results: list[dict] = []
             logging.info(
                 f"Stage 2: Analyzing {len(ready_jobs)} PDBs across {effective_parallel_pdbs} parallel workers..."
             )
@@ -602,25 +754,80 @@ class RINProcess:
             if ready_jobs:
                 with ProcessPoolExecutor(max_workers=effective_parallel_pdbs) as executor:
                     futures = {executor.submit(_analyze_single_pdb_worker, job): job for job in ready_jobs}
-                    done_count = 0
+                    done_count = len(resumed_pdb_ids)
                     try:
                         for fut in as_completed(futures):
                             tracker.check_cancelled()
-                            res = fut.result()
-                            completed_results.append(res)
-                            done_count += 1
-                            logging.info(
-                                f"Completed {res['pdb_name'].upper()} ({done_count}/{len(ready_jobs)}) "
-                                f"in {res['elapsed_sec']:.2f}s"
-                            )
-                            tracker.update(
-                                current_item=done_count,
-                                item_name=res["pdb_name"].upper(),
-                                stage=f"Finished PDB ({effective_parallel_pdbs}x parallel)",
-                                stage_index=2,
-                                total_stages=stages_per_pdb,
-                                advance=1,
-                            )
+                            job = futures[fut]
+                            pdb_name = job["pdb_name"]
+                            try:
+                                res = fut.result()
+                                if not res.get("ok", True):
+                                    if not self.continue_on_error:
+                                        for pending in futures:
+                                            pending.cancel()
+                                        raise RuntimeError(f"{pdb_name} ({res['error_type']}): {res['reason']}")
+                                    done_count += 1
+                                    logging.error(
+                                        f"[FAILED] {pdb_name} during {res['stage']} ({res['error_type']}): {res['reason']}"
+                                    )
+                                    not_processed_pdb_ids.append(pdb_name)
+                                    failed_pdbs.append(
+                                        {
+                                            "pdb_name": pdb_name,
+                                            "stage": res["stage"],
+                                            "error_type": res["error_type"],
+                                            "reason": res["reason"],
+                                        }
+                                    )
+                                    tracker.update(
+                                        current_item=done_count,
+                                        item_name=pdb_name.upper(),
+                                        stage="Failed (skipped)",
+                                        stage_index=2,
+                                        total_stages=stages_per_pdb,
+                                        advance=1,
+                                    )
+                                    continue
+
+                                completed_results.append(res)
+                                done_count += 1
+                                logging.info(
+                                    f"Completed {res['pdb_name'].upper()} ({done_count}/{total_pdbs}) "
+                                    f"in {res['elapsed_sec']:.2f}s"
+                                )
+                                tracker.update(
+                                    current_item=done_count,
+                                    item_name=res["pdb_name"].upper(),
+                                    stage=f"Finished PDB ({effective_parallel_pdbs}x parallel)",
+                                    stage_index=2,
+                                    total_stages=stages_per_pdb,
+                                    advance=1,
+                                )
+                            except Exception as exc:
+                                if not self.continue_on_error:
+                                    for pending in futures:
+                                        pending.cancel()
+                                    raise
+                                done_count += 1
+                                logging.error(f"[FAILED] {pdb_name} during analysis: {exc}")
+                                not_processed_pdb_ids.append(pdb_name)
+                                failed_pdbs.append(
+                                    {
+                                        "pdb_name": pdb_name,
+                                        "stage": "Network / Hinge Analysis",
+                                        "error_type": type(exc).__name__,
+                                        "reason": str(exc),
+                                    }
+                                )
+                                tracker.update(
+                                    current_item=done_count,
+                                    item_name=pdb_name.upper(),
+                                    stage="Failed (skipped)",
+                                    stage_index=2,
+                                    total_stages=stages_per_pdb,
+                                    advance=1,
+                                )
                     except ProcessCancelledError:
                         for pending in futures:
                             pending.cancel()
@@ -635,6 +842,10 @@ class RINProcess:
             deg_high_percentage_dict = {r["pdb_name"]: r["deg_file"] for r in completed_results}
             total_amino_acids_map = {r["pdb_name"]: r["number_of_amino_acid"] for r in completed_results}
             success_pdb_ids = [r["pdb_name"] for r in completed_results]
+
+            self.success_pdb_ids = success_pdb_ids
+            self.resumed_pdb_ids = resumed_pdb_ids
+            self.failed_pdbs = failed_pdbs
 
             if len(success_pdb_ids) > 1:
                 tracker.update(
@@ -659,8 +870,12 @@ class RINProcess:
                 success_pdb_ids,
                 total_amino_acids_map,
                 total_start_time,
+                resumed_pdb_ids=resumed_pdb_ids,
+                failed_pdbs=failed_pdbs,
             )
-            tracker.finish(message=f"Completed ({len(success_pdb_ids)}/{total_pdbs} PDBs)")
+            tracker.finish(
+                message=f"Completed ({len(success_pdb_ids)}/{total_pdbs} PDBs, {len(failed_pdbs)} failed)"
+            )
         finally:
             tracker.close()
 
@@ -684,6 +899,11 @@ class RINProcess:
         total_amino_acids_map = {}
         success_pdb_ids = []
         not_processed_pdb_ids = []
+        failed_pdbs = []
+        resumed_pdb_ids = []
+        self.failed_pdbs = []
+        self.resumed_pdb_ids = []
+        self.success_pdb_ids = []
 
         if output_path_pdb_ids:
             logging.info(f"Processing PDB files: {output_path_pdb_ids}")
@@ -714,127 +934,183 @@ class RINProcess:
                     tracker.check_cancelled()
                     pdb_name = Path(str(pdb_file_path)).stem
 
+                    if self.resume:
+                        is_done, res_count = self._is_pdb_completed(output_path, pdb_name, self.calculation_options)
+                        if is_done:
+                            resumed_pdb_ids.append(pdb_name)
+                            total_amino_acids_map[pdb_name] = res_count
+                            bet_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}')
+                            clos_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}')
+                            deg_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}')
+                            success_pdb_ids.append(pdb_name)
+                            logging.info(f"[RESUME] Skipping already completed PDB: {pdb_name}")
+                            tracker.update(
+                                current_item=pdb_idx,
+                                item_name=pdb_name.upper(),
+                                stage="Resumed (already completed)",
+                                stage_index=stages_per_pdb,
+                                total_stages=stages_per_pdb,
+                                advance=stages_per_pdb,
+                            )
+                            continue
+
                     start_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
+                    completed_stages = 0
+                    current_stage = "Residue Network Builder"
 
                     log_util.log_star_message(pdb_name.upper())
                     logging.info(f'Start time: {start_time.time()}')
 
-                    tracker.update(
-                        current_item=pdb_idx,
-                        item_name=pdb_name.upper(),
-                        stage="Residue Network Builder",
-                        stage_index=1,
-                        total_stages=stages_per_pdb,
-                        advance=0,
-                    )
-                    residue_network_builder, is_success = self._process_residue_network_builder(pdb_name=pdb_name,
-                                                                                                pdb_path=pdb_file_path,
-                                                                                                use_preprocess=True,
-                                                                                                destination_output_path=output_path,
-                                                                                                calculation_options=self.calculation_options)
-
-                    if not is_success:
-                        logging.info(
-                            f"{pdb_name}: No residue–residue interactions were detected "
-                            f"within the specified distance cutoff "
-                            f"(≤ {residue_network_builder.cutoff} Å). "
-                            f"Edge weights could not be constructed."
-                        )
-                        logging.warning(
-                            f"{pdb_name}: No residue–residue interactions were detected "
-                            f"within the specified distance cutoff "
-                            f"(≤ {residue_network_builder.cutoff} Å). "
-                            f"Edge weights could not be constructed."
-                        )
-
-                        not_processed_pdb_ids.append(pdb_name)
+                    try:
                         tracker.update(
                             current_item=pdb_idx,
                             item_name=pdb_name.upper(),
-                            stage="Skipped (no contacts)",
+                            stage=current_stage,
+                            stage_index=1,
+                            total_stages=stages_per_pdb,
+                            advance=0,
+                        )
+                        residue_network_builder, is_success = self._process_residue_network_builder(pdb_name=pdb_name,
+                                                                                                    pdb_path=pdb_file_path,
+                                                                                                    use_preprocess=True,
+                                                                                                    destination_output_path=output_path,
+                                                                                                    calculation_options=self.calculation_options)
+
+                        if not is_success:
+                            msg = f"No residue-residue interactions detected within cutoff (<= {residue_network_builder.cutoff} A)."
+                            logging.warning(f"{pdb_name}: {msg}")
+                            not_processed_pdb_ids.append(pdb_name)
+                            failed_pdbs.append(
+                                {
+                                    "pdb_name": pdb_name,
+                                    "stage": current_stage,
+                                    "error_type": "NoContactsError",
+                                    "reason": msg,
+                                }
+                            )
+                            tracker.update(
+                                current_item=pdb_idx,
+                                item_name=pdb_name.upper(),
+                                stage="Skipped (no contacts)",
+                                stage_index=stages_per_pdb,
+                                total_stages=stages_per_pdb,
+                                advance=stages_per_pdb,
+                            )
+                            continue
+
+                        number_of_amino_acid = residue_network_builder.get_number_of_amino_acid()
+
+                        current_stage = "Centrality Analyzer"
+                        tracker.update(
+                            current_item=pdb_idx,
+                            item_name=pdb_name.upper(),
+                            stage=current_stage,
+                            stage_index=2,
+                            total_stages=stages_per_pdb,
+                            advance=1,
+                        )
+                        completed_stages = 1
+                        ca = self._process_centrality_analyzer(pdb_name=pdb_name,
+                                                               number_of_amino_acid=number_of_amino_acid,
+                                                               destination_output_path=output_path,
+                                                               calculation_options=self.calculation_options,
+                                                               actual_residue_number_map=residue_network_builder.get_actual_residue_number_map())
+
+                        current_stage = "Centrality PDB Mapper"
+                        tracker.update(
+                            current_item=pdb_idx,
+                            item_name=pdb_name.upper(),
+                            stage=current_stage,
+                            stage_index=3,
+                            total_stages=stages_per_pdb,
+                            advance=1,
+                        )
+                        completed_stages = 2
+                        cpm = self._process_centrality_pdb_mapper(graph=ca.graph,
+                                                                  pdb_name=pdb_name,
+                                                                  destination_output_path=output_path,
+                                                                  calculation_options=self.calculation_options)
+
+                        current_stage = "Quantile Analyzer"
+                        tracker.update(
+                            current_item=pdb_idx,
+                            item_name=pdb_name.upper(),
+                            stage=current_stage,
+                            stage_index=4,
+                            total_stages=stages_per_pdb,
+                            advance=1,
+                        )
+                        completed_stages = 3
+                        self._process_quantiles(ca=ca, use_parallel=(self.resolved_device == "legacy"))
+
+                        current_stage = "Hinge Residues Analyzer"
+                        tracker.update(
+                            current_item=pdb_idx,
+                            item_name=pdb_name.upper(),
+                            stage=current_stage,
+                            stage_index=5,
+                            total_stages=stages_per_pdb,
+                            advance=1,
+                        )
+                        completed_stages = 4
+                        hc = self._process_hinge_analyzer(graph=ca.graph,
+                                                          pdb_name=pdb_name,
+                                                          destination_output_path=output_path,
+                                                          actual_residue_number_map=residue_network_builder.get_actual_residue_number_map(),
+                                                          calculation_options=self.calculation_options)
+
+                        bet_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}'
+                        clos_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}'
+                        deg_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}'
+
+                        bet_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, bet_high_percentage_filename)
+                        clos_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, clos_high_percentage_filename)
+                        deg_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, deg_high_percentage_filename)
+                        total_amino_acids_map[pdb_name] = number_of_amino_acid
+
+                        tracker.update(
+                            current_item=pdb_idx,
+                            item_name=pdb_name.upper(),
+                            stage="Finished PDB",
                             stage_index=stages_per_pdb,
                             total_stages=stages_per_pdb,
-                            advance=stages_per_pdb,
+                            advance=1,
                         )
-                        continue
 
-                    number_of_amino_acid = residue_network_builder.get_number_of_amino_acid()
-                    total_amino_acids_map[pdb_name] = number_of_amino_acid
+                        end_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
+                        logging.info(f'End time: {end_time.time()}')
+                        delta = end_time - start_time
+                        logging.info(f"Elapsed duration for {pdb_name.upper()} is {delta.total_seconds()} seconds")
+                        log_util.log_star_message(pdb_name.upper())
+                        success_pdb_ids.append(pdb_name)
+                    except ProcessCancelledError:
+                        raise
+                    except Exception as exc:
+                        if not self.continue_on_error:
+                            raise
+                        logging.error(f"[FAILED] {pdb_name} during {current_stage}: {exc}")
+                        not_processed_pdb_ids.append(pdb_name)
+                        failed_pdbs.append(
+                            {
+                                "pdb_name": pdb_name,
+                                "stage": current_stage,
+                                "error_type": type(exc).__name__,
+                                "reason": str(exc),
+                            }
+                        )
+                        remaining_units = max(0, stages_per_pdb - completed_stages)
+                        tracker.update(
+                            current_item=pdb_idx,
+                            item_name=pdb_name.upper(),
+                            stage="Failed (skipped)",
+                            stage_index=stages_per_pdb,
+                            total_stages=stages_per_pdb,
+                            advance=remaining_units,
+                        )
 
-                    tracker.update(
-                        current_item=pdb_idx,
-                        item_name=pdb_name.upper(),
-                        stage="Centrality Analyzer",
-                        stage_index=2,
-                        total_stages=stages_per_pdb,
-                        advance=1,
-                    )
-                    ca = self._process_centrality_analyzer(pdb_name=pdb_name,
-                                                           number_of_amino_acid=number_of_amino_acid,
-                                                           destination_output_path=output_path,
-                                                           calculation_options=self.calculation_options,
-                                                           actual_residue_number_map=residue_network_builder.get_actual_residue_number_map())
-
-                    bet_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.BET.display_name)}'
-                    clos_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.CLOS.display_name)}'
-                    deg_high_percentage_filename = f'{pdb_name}_{HIGH_PERCENTAGE_TEMPLATE.format(type=CentralityType.DEG.display_name)}'
-
-                    bet_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, bet_high_percentage_filename)
-                    clos_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, clos_high_percentage_filename)
-                    deg_high_percentage_dict[pdb_name] = os.path.join(output_path, pdb_name, deg_high_percentage_filename)
-
-                    tracker.update(
-                        current_item=pdb_idx,
-                        item_name=pdb_name.upper(),
-                        stage="Centrality PDB Mapper",
-                        stage_index=3,
-                        total_stages=stages_per_pdb,
-                        advance=1,
-                    )
-                    cpm = self._process_centrality_pdb_mapper(graph=ca.graph,
-                                                              pdb_name=pdb_name,
-                                                              destination_output_path=output_path,
-                                                              calculation_options=self.calculation_options)
-
-                    tracker.update(
-                        current_item=pdb_idx,
-                        item_name=pdb_name.upper(),
-                        stage="Quantile Analyzer",
-                        stage_index=4,
-                        total_stages=stages_per_pdb,
-                        advance=1,
-                    )
-                    self._process_quantiles(ca=ca, use_parallel=(self.resolved_device == "legacy"))
-
-                    tracker.update(
-                        current_item=pdb_idx,
-                        item_name=pdb_name.upper(),
-                        stage="Hinge Residues Analyzer",
-                        stage_index=5,
-                        total_stages=stages_per_pdb,
-                        advance=1,
-                    )
-                    hc = self._process_hinge_analyzer(graph=ca.graph,
-                                                      pdb_name=pdb_name,
-                                                      destination_output_path=output_path,
-                                                      actual_residue_number_map=residue_network_builder.get_actual_residue_number_map(),
-                                                      calculation_options=self.calculation_options)
-
-                    tracker.update(
-                        current_item=pdb_idx,
-                        item_name=pdb_name.upper(),
-                        stage="Finished PDB",
-                        stage_index=stages_per_pdb,
-                        total_stages=stages_per_pdb,
-                        advance=1,
-                    )
-
-                    end_time = datetime.strptime(datetime.now().strftime("%H:%M:%S"), "%H:%M:%S")
-                    logging.info(f'End time: {end_time.time()}')
-                    delta = end_time - start_time
-                    logging.info(f"Elapsed duration for {pdb_name.upper()} is {delta.total_seconds()} seconds")
-                    log_util.log_star_message(pdb_name.upper())
-                    success_pdb_ids.append(pdb_name)
+                self.success_pdb_ids = success_pdb_ids
+                self.resumed_pdb_ids = resumed_pdb_ids
+                self.failed_pdbs = failed_pdbs
 
                 if len(success_pdb_ids) > 1:
                     tracker.update(
@@ -852,8 +1128,10 @@ class RINProcess:
                                                   calculation_options=self.calculation_options)
 
                 self._print_summary(not_processed_pdb_ids, output_path, success_pdb_ids, total_amino_acids_map,
-                                    total_start_time)
-                tracker.finish(message=f"Completed ({len(success_pdb_ids)}/{total_pdbs} PDBs)")
+                                    total_start_time, resumed_pdb_ids=resumed_pdb_ids, failed_pdbs=failed_pdbs)
+                tracker.finish(
+                    message=f"Completed ({len(success_pdb_ids)}/{total_pdbs} PDBs, {len(failed_pdbs)} failed)"
+                )
             finally:
                 tracker.close()
 
@@ -934,6 +1212,12 @@ def build_parser():
                         type=int,
                         default=6,
                         help="Number of PDB structures batched together on CUDA GPU for contact calculation (default: 6).")
+    parser.add_argument("--resume",
+                        action="store_true",
+                        help="Skip PDB structures that already have completed outputs in --output_path.")
+    parser.add_argument("--stop-on-error",
+                        action="store_true",
+                        help="Abort the run immediately if any PDB fails instead of logging it to failed_pdbs_report.csv and continuing.")
     args = parser.parse_args()
     return args
 
@@ -959,7 +1243,9 @@ def main():
                      show_progress=not args.no_progress,
                      device=args.device,
                      parallel_pdbs=args.parallel_pdbs,
-                     gpu_batch_size=args.gpu_batch_size)
+                     gpu_batch_size=args.gpu_batch_size,
+                     resume=args.resume,
+                     continue_on_error=not args.stop_on_error)
 
     rin.start_process()
 

@@ -34,6 +34,9 @@ def test_gui_window_instantiates_and_updates_progress():
         assert win.pdb_list_widget.count() == 5
         assert win.device_combo.count() == 4
         assert "Detected:" in win.hw_badge_label.text()
+        assert win.resume_cb.isChecked() is False
+        assert win.continue_on_error_cb.isChecked() is True
+        assert win.open_output_btn.text() == "Open Output Folder"
 
         evt = ProgressEvent(
             module="RINProcess",
